@@ -1,0 +1,10 @@
+# build output
+dist/
+
+# test virtual drive (64MB)
+test/*.vhd
+
+# personal helper, not part of the project
+gen-github-ssh-key.ps1
+
+*.quarantine
