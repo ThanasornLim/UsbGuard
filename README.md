@@ -35,6 +35,12 @@
 ```
 ได้ไฟล์ `dist\UsbGuard.exe`
 
+## ออกเวอร์ชันใหม่
+1. แก้ `AppInfo.Version` ใน `src\UsbGuard.cs` แล้ว commit + push
+2. ปิด USB Guard แล้วรัน `tools\release.ps1 -Notes "สิ่งที่เปลี่ยน"`
+   สคริปต์จะ build, ทำ zip, คำนวณ SHA-256 และสร้าง GitHub Release ให้
+3. โปรแกรมของผู้ใช้จะเจออัปเดตเองภายในวันนั้น (เช็กวันละครั้ง) แล้วตรวจ SHA-256 ก่อนติดตั้ง
+
 ## ทดสอบ
 - `test\make_fake_virus.ps1 <path>` สร้างไวรัสปลอม (ไฟล์ข้อความธรรมดา ไม่มีอันตราย)
 - `test\sim_usb.ps1 infect | plug | unplug | delete` จำลองแฟลชไดรฟ์ด้วยไดรฟ์เสมือน (VHD, ต้องใช้ admin)

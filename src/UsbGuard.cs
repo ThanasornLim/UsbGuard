@@ -23,7 +23,7 @@ namespace UsbGuard
 {
     static class AppInfo
     {
-        public const string Version = "1.1.0";
+        public const string Version = "1.2.0";
         public const string Credit = "Win and the Gank";
         public static Icon GetIcon(int size)
         {
@@ -41,9 +41,17 @@ namespace UsbGuard
             if (args.Length >= 2 && args[0].Equals("/scan", StringComparison.OrdinalIgnoreCase))
             {
                 var s = new Scanner(Console.WriteLine);
-                var r = s.ScanDrive(args[1], false);
+                var r = s.ScanDrive(args[1], args.Length > 2 && args[2].Equals("/defender", StringComparison.OrdinalIgnoreCase));
                 Console.WriteLine("Threats: " + r.Threats + ", Restored: " + r.Restored);
                 return r.Threats > 0 ? 1 : 0;
+            }
+
+            // ตรวจอัปเดตจาก command line:  UsbGuard.exe /checkupdate
+            if (args.Length >= 1 && args[0].Equals("/checkupdate", StringComparison.OrdinalIgnoreCase))
+            {
+                var u = Updater.Check();
+                Console.WriteLine(u == null ? "up to date (v" + AppInfo.Version + ")" : "update " + u.Tag + " exe=" + u.ExeUrl + " sha256=" + u.Sha256);
+                return u == null ? 0 : 2;
             }
 
             // โหมดนักพัฒนา: เก็บภาพหน้าจอ UI โดยไม่เริ่มระบบป้องกัน  UsbGuard.exe /uipreview out.png
@@ -61,6 +69,11 @@ namespace UsbGuard
                 var hf = f.ShowHelp(); hf.Activate(); Application.DoEvents(); Thread.Sleep(600); Application.DoEvents();
                 using (var hb = new Bitmap(hf.Width, hf.Height)) { using (var g = Graphics.FromImage(hb)) g.CopyFromScreen(hf.Location, Point.Empty, hf.Size); hb.Save(Path.ChangeExtension(args[1], ".help.png")); }
                 hf.Close();
+                f.ShowUpdate(new UpdateInfo { Version = new Version(1, 2, 0), Tag = "v1.2.0", Notes = "- เพิ่มระบบอัปเดตอัตโนมัติ\n- แก้ Defender แจ้งไวรัสผิด\n- ไม่จับโปรแกรมที่มีลายเซ็นดิจิทัลถูกต้อง", ExeUrl = "x", Sha256 = "x", PageUrl = "x" });
+                Application.DoEvents(); Thread.Sleep(600); Application.DoEvents();
+                var uf = Application.OpenForms.Cast<Form>().Last();
+                using (var ub = new Bitmap(uf.Width, uf.Height)) { using (var g = Graphics.FromImage(ub)) g.CopyFromScreen(uf.Location, Point.Empty, uf.Size); ub.Save(Path.ChangeExtension(args[1], ".update.png")); }
+                uf.Close();
                 f.Dispose();
                 Toast.Show("เจอไวรัสในแฟลชไดรฟ์ E: แต่ไม่ต้องห่วง!", "เราจัดการให้เรียบร้อยแล้ว กักไวรัสไว้ 6 ไฟล์ และกู้ไฟล์ที่โดนซ่อนกลับมาให้ 3 รายการ\nเปิดใช้งานแฟลชไดรฟ์ต่อได้เลย", 2, "Leelawadee UI", () => { });
                 Application.DoEvents(); Thread.Sleep(300); Application.DoEvents();
@@ -85,6 +98,55 @@ namespace UsbGuard
     // ======================================================================
     //  Scanner: ตรวจ/ล้าง USB
     // ======================================================================
+    // ตรวจลายเซ็นดิจิทัล (Authenticode) ของไฟล์ผ่าน WinVerifyTrust - แบบออฟไลน์ ไม่ต่อเน็ต
+    static class Signature
+    {
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+        struct FileInfo { public uint cbStruct; [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)] public string path; public IntPtr hFile; public IntPtr known; }
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+        struct Data
+        {
+            public uint cbStruct; public IntPtr policy; public IntPtr sip; public uint uiChoice; public uint revocation; public uint unionChoice;
+            public IntPtr pFile; public uint stateAction; public IntPtr state; public IntPtr url; public uint provFlags; public uint uiContext; public IntPtr sigSettings;
+        }
+        [System.Runtime.InteropServices.DllImport("wintrust.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+        static extern int WinVerifyTrust(IntPtr hwnd, ref Guid action, ref Data data);
+        static Guid GenericVerifyV2 = new Guid("00AAC56B-CD44-11d0-8CC2-00C04FC295EE");
+
+        static readonly string[] PeExt = { ".exe", ".dll", ".msi", ".scr", ".cpl", ".sys", ".ocx" };
+
+        public static bool IsTrusted(string path)
+        {
+            if (!PeExt.Contains(Path.GetExtension(path), StringComparer.OrdinalIgnoreCase)) return false;
+            IntPtr pFile = IntPtr.Zero;
+            try
+            {
+                var fi = new FileInfo { cbStruct = (uint)System.Runtime.InteropServices.Marshal.SizeOf(typeof(FileInfo)), path = path };
+                pFile = System.Runtime.InteropServices.Marshal.AllocHGlobal(System.Runtime.InteropServices.Marshal.SizeOf(typeof(FileInfo)));
+                System.Runtime.InteropServices.Marshal.StructureToPtr(fi, pFile, false);
+                var d = new Data
+                {
+                    cbStruct = (uint)System.Runtime.InteropServices.Marshal.SizeOf(typeof(Data)),
+                    uiChoice = 2,          // WTD_UI_NONE
+                    revocation = 0,        // WTD_REVOKE_NONE
+                    unionChoice = 1,       // WTD_CHOICE_FILE
+                    pFile = pFile,
+                    provFlags = 0x1000     // WTD_CACHE_ONLY_URL_RETRIEVAL (ไม่ออกเน็ต)
+                };
+                return WinVerifyTrust(IntPtr.Zero, ref GenericVerifyV2, ref d) == 0;
+            }
+            catch { return false; }
+            finally
+            {
+                if (pFile != IntPtr.Zero)
+                {
+                    System.Runtime.InteropServices.Marshal.DestroyStructure(pFile, typeof(FileInfo));
+                    System.Runtime.InteropServices.Marshal.FreeHGlobal(pFile);
+                }
+            }
+        }
+    }
+
     class ScanResult { public bool Cancelled; public int Threats; public int Restored; public List<string> Items = new List<string>(); }
 
     class Scanner
@@ -194,6 +256,8 @@ namespace UsbGuard
                 // นามสกุลซ้อน เช่น photo.jpg.exe
                 string inner = Path.GetExtension(noExt);
                 if (DocExt.Contains(inner, StringComparer.OrdinalIgnoreCase)) return "ไฟล์ปลอมนามสกุล (" + name + ")";
+                // โปรแกรมที่มีลายเซ็นดิจิทัลถูกต้อง (เช่น โปรแกรมที่ผู้ผลิต USB แถมมา) -> ไม่แตะ
+                if (Signature.IsTrusted(f)) { log("[ข้าม] โปรแกรมมีลายเซ็นดิจิทัลถูกต้อง: " + f); return null; }
                 // exe ชื่อเหมือนโฟลเดอร์ (ปลอมเป็นโฟลเดอร์)
                 if (dirNames.Contains(noExt)) return "โปรแกรมปลอมชื่อเหมือนโฟลเดอร์";
                 if (hidden) return "ไฟล์โปรแกรม/สคริปต์ที่ถูกซ่อน";
@@ -313,16 +377,22 @@ namespace UsbGuard
             log("กำลังสแกนด้วย Windows Defender ...");
             try
             {
-                var psi = new ProcessStartInfo(mp, "-Scan -ScanType 3 -File \"" + root.TrimEnd('\\') + "\\\" -DisableRemediation:0");
+                // หมายเหตุ: path ที่ลงท้ายด้วย \ ก่อนเครื่องหมายคำพูด ต้องเป็น \\ ไม่งั้น \" จะกลายเป็นตัวอักษร " แล้ว Defender error
+                var psi = new ProcessStartInfo(mp, "-Scan -ScanType 3 -File \"" + root.TrimEnd('\\') + "\\\\\"");
                 psi.UseShellExecute = false; psi.CreateNoWindow = true; psi.RedirectStandardOutput = true;
+                var outText = new StringBuilder();
                 using (var p = Process.Start(psi))
                 {
-                    p.OutputDataReceived += (s, e) => { };
+                    p.OutputDataReceived += (s, e) => { if (e.Data != null) lock (outText) outText.AppendLine(e.Data); };
                     p.BeginOutputReadLine();
                     var sw = Stopwatch.StartNew();
                     while (!p.WaitForExit(300))
                         if (Cancel.Requested || sw.Elapsed.TotalMinutes > 30) { try { p.Kill(); } catch { } log("[Defender] หยุดการสแกนแล้ว"); return; }
-                    if (p.ExitCode == 2) { r.Threats++; log("[Defender] พบและจัดการภัยคุกคามแล้ว (ดูใน Windows Security > Protection history)"); }
+                    p.WaitForExit();
+                    string o; lock (outText) o = outText.ToString();
+                    // exit code 2 ใช้ทั้งตอน "เจอภัย" และตอน "error" ต้องดูข้อความประกอบด้วย
+                    if (o.Contains("CmdTool: Failed")) log("[Defender] ตรวจซ้ำไม่สำเร็จ (ข้ามขั้นนี้)");
+                    else if (p.ExitCode == 2 && !o.Contains("found no threats")) { r.Threats++; log("[Defender] พบและจัดการภัยคุกคามแล้ว (ดูใน Windows Security > Protection history)"); }
                     else log("[Defender] ไม่พบภัยเพิ่มเติม");
                 }
             }
@@ -668,7 +738,16 @@ namespace UsbGuard
                 if (preview) { tray.Visible = false; Log("USB Guard เริ่มทำงาน - เฝ้าดูการเสียบ USB"); Log("[กักกัน] Shortcut virus (.lnk สั่งรัน cmd.exe) : E:\\USB Drive.lnk"); Log("=== สแกนเสร็จ E:\\ : พบภัย 1 รายการ ==="); SetStatus(Status.Busy, "กำลังตรวจเครื่อง...", "ใช้เวลาไม่กี่วินาที ใช้งานเครื่องต่อได้ตามปกติ"); return; }
                 if (this.startHidden) BeginInvoke(new Action(Hide));
                 Log("USB Guard เริ่มทำงาน - เฝ้าดูการเสียบ USB");
-                Notify("USB Guard พร้อมป้องกันแล้ว", "เสียบแฟลชไดรฟ์ได้เลย เราจะตรวจให้อัตโนมัติ", false);  // แจ้งครั้งเดียวตอนเปิดโปรแกรม
+                if (Environment.GetCommandLineArgs().Any(a => a.Equals("/updated", StringComparison.OrdinalIgnoreCase)))
+                    Notify("อัปเดตเป็น v" + AppInfo.Version + " เรียบร้อย", "USB Guard พร้อมป้องกันแล้ว", false);
+                else
+                    Notify("USB Guard พร้อมป้องกันแล้ว", "เสียบแฟลชไดรฟ์ได้เลย เราจะตรวจให้อัตโนมัติ", false);  // แจ้งครั้งเดียวตอนเปิดโปรแกรม
+                // ตรวจอัปเดตอัตโนมัติ วันละครั้ง (รอ 20 วิหลังเปิด ไม่ให้แย่งตอนบูตเครื่อง)
+                var upTimer = new System.Windows.Forms.Timer { Interval = 20000 };
+                upTimer.Tick += (s2, e2) => { upTimer.Stop(); upTimer.Dispose();
+                    int today = (int)(DateTime.UtcNow - new DateTime(2020, 1, 1)).TotalDays;
+                    if (GetSetting("AutoUpdate", 1) == 1 && GetSetting("LastUpdateCheck", 0) != today) { SaveSetting("LastUpdateCheck", today); CheckUpdateAsync(false, null); } };
+                upTimer.Start();
                 pc.Harden(chkWsh.Checked);
                 if (HasOldRunKey() || IsStartup()) { SetStartup(true); chkStartup.Checked = IsStartup(); }  // ย้ายจากเวอร์ชันเก่า + อัปเดต path ถ้าย้าย/เปลี่ยนชื่อไฟล์
                 if (!IsStartup() && GetSetting("FirstRun", 1) == 1) { SetStartup(true); chkStartup.Checked = true; SaveSetting("FirstRun", 0); }
@@ -773,19 +852,114 @@ namespace UsbGuard
             return f;
         }
 
+        // ---------- อัปเดต ----------
+        bool updateBusy;
+        // manual = ผู้ใช้กดเอง (บอกผลเสมอ), ไม่งั้นเงียบถ้าไม่มีอะไรใหม่/เน็ตไม่มี
+        void CheckUpdateAsync(bool manual, Button btn)
+        {
+            if (updateBusy) return;
+            updateBusy = true;
+            if (btn != null) { btn.Enabled = false; btn.Text = "กำลังตรวจ..."; }
+            Async(() =>
+            {
+                UpdateInfo info = null; string err = null;
+                try { info = Updater.Check(); } catch (Exception ex) { err = ex.Message; }
+                finally { updateBusy = false; }
+                BeginInvoke(new Action(() =>
+                {
+                    if (btn != null && !btn.IsDisposed) { btn.Enabled = true; btn.Text = "ตรวจหาอัปเดต"; }
+                    if (err != null)
+                    {
+                        Log("ตรวจหาอัปเดตไม่สำเร็จ: " + err);
+                        if (manual) MessageBox.Show(this, "ตรวจหาอัปเดตไม่สำเร็จ\nกรุณาเช็กอินเทอร์เน็ตแล้วลองใหม่", "ตรวจหาอัปเดต", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        return;
+                    }
+                    if (info == null)
+                    {
+                        if (manual) MessageBox.Show(this, "คุณใช้เวอร์ชันล่าสุดแล้ว (v" + AppInfo.Version + ")", "ตรวจหาอัปเดต", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        return;
+                    }
+                    Log("มีเวอร์ชันใหม่: " + info.Tag);
+                    if (!manual && GetSettingStr("SkipVersion") == info.Tag) return;   // ผู้ใช้เลือกข้ามเวอร์ชันนี้
+                    if (manual) ShowUpdate(info);
+                    else Toast.Show("มีเวอร์ชันใหม่ " + info.Tag, "คลิกที่นี่เพื่อดูว่ามีอะไรใหม่และอัปเดต", 0, uiFont, () => ShowUpdate(info));
+                }));
+            });
+        }
+
+        public void ShowUpdate(UpdateInfo info)
+        {
+            var f = new Form { Text = "อัปเดต USB Guard", ClientSize = new Size(560, 480), StartPosition = FormStartPosition.CenterScreen, Font = Font, Icon = Icon,
+                BackColor = Theme.Bg, MinimizeBox = false, MaximizeBox = false, FormBorderStyle = FormBorderStyle.FixedDialog };
+            var head = new Label { Text = "มีเวอร์ชันใหม่  " + info.Tag, Font = new Font(uiFont, 16f, FontStyle.Bold), ForeColor = Theme.Text, AutoSize = true, Location = new Point(24, 20) };
+            var sub = new Label { Text = "ตอนนี้คุณใช้ v" + AppInfo.Version + "  ·  อัปเดตแล้วโปรแกรมจะเปิดใหม่เอง (ใช้เวลาไม่กี่วินาที)", ForeColor = Theme.Muted, AutoSize = true, Location = new Point(26, 58) };
+            var card = new RoundPanel { Bounds = new Rectangle(20, 90, 520, 290), Padding = new Padding(16, 12, 8, 12) };
+            var notes = new RichTextBox { Dock = DockStyle.Fill, ReadOnly = true, BorderStyle = BorderStyle.None, BackColor = Color.White, ForeColor = Theme.Text, Font = new Font(uiFont, 10f), DetectUrls = false,
+                Text = string.IsNullOrWhiteSpace(info.Notes) ? "(ไม่มีรายละเอียด)" : "มีอะไรใหม่\r\n\r\n" + info.Notes.Replace("\r\n", "\n").Replace("\n", "\r\n") };
+            card.Controls.Add(notes);
+            var status = new Label { ForeColor = Theme.Muted, AutoSize = true, Location = new Point(24, 392) };
+            var go = PrimaryButton("อัปเดตเลย"); go.Bounds = new Rectangle(396, 420, 144, 40);
+            var later = new Button { Text = "ไว้ทีหลัง", Bounds = new Rectangle(280, 420, 106, 40), FlatStyle = FlatStyle.Flat, BackColor = Color.White, ForeColor = Theme.Text, Cursor = Cursors.Hand };
+            later.FlatAppearance.BorderColor = Theme.Border;
+            var skip = new LinkLabel { Text = "ข้ามเวอร์ชันนี้", AutoSize = true, Location = new Point(24, 431), LinkColor = Theme.Muted };
+            later.Click += (s, e) => f.Close();
+            skip.Click += (s, e) => { SaveSettingStr("SkipVersion", info.Tag); f.Close(); };
+
+            if (info.ExeUrl == null || info.Sha256 == null)
+            {
+                // ไม่มีไฟล์หรือไม่มี hash ให้ตรวจ -> ไม่ติดตั้งให้อัตโนมัติ ให้ไปโหลดเองจากหน้า GitHub
+                status.Text = "เวอร์ชันนี้ต้องดาวน์โหลดเองจากหน้า GitHub";
+                go.Text = "เปิดหน้าดาวน์โหลด";
+                go.Click += (s, e) => { Process.Start(info.PageUrl); f.Close(); };
+            }
+            else go.Click += (s, e) =>
+            {
+                go.Enabled = later.Enabled = false; skip.Enabled = false; f.ControlBox = false;
+                status.Text = "กำลังดาวน์โหลด... 0%";
+                Async(() =>
+                {
+                    try
+                    {
+                        string file = Updater.Download(info, p => BeginInvoke(new Action(() => { status.Text = "กำลังดาวน์โหลด... " + p + "%"; })));
+                        BeginInvoke(new Action(() => { status.Text = "ตรวจไฟล์ผ่านแล้ว กำลังติดตั้ง..."; }));
+                        Log("ดาวน์โหลด " + info.Tag + " และตรวจ SHA-256 ผ่านแล้ว กำลังติดตั้ง");
+                        Updater.ApplyAndRestart(file);
+                        BeginInvoke(new Action(() => { reallyExit = true; Close(); }));   // ปิดตัวเองให้สคริปต์สลับไฟล์
+                    }
+                    catch (Exception ex)
+                    {
+                        Log("อัปเดตไม่สำเร็จ: " + ex.Message);
+                        BeginInvoke(new Action(() =>
+                        {
+                            status.Text = ""; go.Enabled = later.Enabled = skip.Enabled = true; f.ControlBox = true;
+                            MessageBox.Show(f, "อัปเดตไม่สำเร็จ\n" + ex.Message, "อัปเดต", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        }));
+                    }
+                });
+            };
+            f.Controls.AddRange(new Control[] { head, sub, card, status, go, later, skip });
+            f.Show(); f.Activate();
+        }
+
         void ShowAbout()
         {
-            var f = new Form { Text = "เกี่ยวกับ", ClientSize = new Size(420, 340), StartPosition = FormStartPosition.CenterScreen,
+            var f = new Form { Text = "เกี่ยวกับ", ClientSize = new Size(420, 420), StartPosition = FormStartPosition.CenterScreen,
                 Font = Font, Icon = Icon, FormBorderStyle = FormBorderStyle.FixedDialog, MaximizeBox = false, MinimizeBox = false, BackColor = Color.White };
             var b = new PictureBox { Image = AppInfo.GetIcon(128).ToBitmap(), SizeMode = PictureBoxSizeMode.Zoom, Bounds = new Rectangle(170, 28, 80, 80) };
             var title = new Label { Text = "USB Guard", Font = new Font(uiFont, 18f, FontStyle.Bold), ForeColor = Theme.Text, TextAlign = ContentAlignment.MiddleCenter, Bounds = new Rectangle(0, 118, 420, 40) };
             var ver = new Label { Text = "เวอร์ชัน " + AppInfo.Version, ForeColor = Theme.Muted, TextAlign = ContentAlignment.MiddleCenter, Bounds = new Rectangle(0, 158, 420, 24) };
             var desc = new Label { Text = "โปรแกรมป้องกันและล้างไวรัสจากแฟลชไดรฟ์ สำหรับ Windows", ForeColor = Theme.Text, TextAlign = ContentAlignment.MiddleCenter, Bounds = new Rectangle(0, 194, 420, 24) };
             var credit = new Label { Text = "Credit by " + AppInfo.Credit, Font = new Font(uiFont, 10.5f, FontStyle.Bold), ForeColor = Theme.Primary, TextAlign = ContentAlignment.MiddleCenter, Bounds = new Rectangle(0, 228, 420, 26) };
-            var ok = PrimaryButton("ปิด"); ok.Bounds = new Rectangle(150, 278, 120, 38);
+            var upd = new Button { Text = "ตรวจหาอัปเดต", Bounds = new Rectangle(110, 272, 200, 38), FlatStyle = FlatStyle.Flat, BackColor = Theme.PrimarySoft, ForeColor = Theme.Primary, Font = new Font(uiFont, 10f, FontStyle.Bold), Cursor = Cursors.Hand };
+            upd.FlatAppearance.BorderSize = 0;
+            upd.Click += (s, e) => CheckUpdateAsync(true, upd);
+            var auto = new CheckBox { Text = "ตรวจหาอัปเดตอัตโนมัติวันละครั้ง", AutoSize = true, ForeColor = Theme.Muted, Checked = GetSetting("AutoUpdate", 1) == 1 };
+            auto.Location = new Point((420 - auto.PreferredSize.Width) / 2, 318);
+            auto.CheckedChanged += (s, e) => SaveSetting("AutoUpdate", auto.Checked ? 1 : 0);
+            var ok = PrimaryButton("ปิด"); ok.Bounds = new Rectangle(150, 362, 120, 38);
             ok.Click += (s, e) => f.Close();
             f.AcceptButton = ok; f.CancelButton = ok;
-            f.Controls.AddRange(new Control[] { b, title, ver, desc, credit, ok });
+            f.Controls.AddRange(new Control[] { b, title, ver, desc, credit, upd, auto, ok });
             f.Show();
         }
 
@@ -826,10 +1000,19 @@ namespace UsbGuard
         // ---------- ตัวช่วยสร้าง UI ----------
         enum Status { Safe, Busy, Warn }
 
+        System.Windows.Forms.Timer revertTimer;
         void SetStatus(Status st, string title, string sub)
         {
             Action a = () =>
             {
+                // ผลลัพธ์ (ไม่ใช่สถานะปกติ) แสดงสักพักแล้วกลับเป็นหน้าปกติเอง: เจอไวรัส 1 นาที, ปลอดภัย 15 วิ
+                if (revertTimer == null)
+                {
+                    revertTimer = new System.Windows.Forms.Timer();
+                    revertTimer.Tick += (s2, e2) => { revertTimer.Stop(); SetStatus(Status.Safe, null, null); };
+                }
+                revertTimer.Stop();
+                if (st != Status.Busy && title != null) { revertTimer.Interval = st == Status.Warn ? 60000 : 15000; revertTimer.Start(); }
                 Color c = st == Status.Safe ? Theme.Safe : st == Status.Busy ? Theme.Primary : Theme.Warn;
                 header.BackColor = c; badge.Color = c; badge.Mode = (int)st; badge.Invalidate();
                 lblStatus.Text = title ?? (st == Status.Safe ? "เครื่องของคุณปลอดภัย" : st == Status.Busy ? "กำลังสแกน..." : "พบไวรัสและล้างเรียบร้อย");
@@ -1085,6 +1268,8 @@ namespace UsbGuard
                 : Schtasks("/Delete /F /TN " + TaskName);
             if (on && rc != 0) Log("ตั้งให้เปิดเองตอนเปิดเครื่องไม่สำเร็จ (schtasks รหัส " + rc + ")");
         }
+        string GetSettingStr(string n) { using (var k = Registry.CurrentUser.CreateSubKey(CfgKey)) return k.GetValue(n) as string; }
+        void SaveSettingStr(string n, string v) { using (var k = Registry.CurrentUser.CreateSubKey(CfgKey)) k.SetValue(n, v); }
         int GetSetting(string n, int def) { using (var k = Registry.CurrentUser.CreateSubKey(CfgKey)) return Convert.ToInt32(k.GetValue(n, def)); }
         void SaveSetting(string n, int v) { using (var k = Registry.CurrentUser.CreateSubKey(CfgKey)) k.SetValue(n, v, RegistryValueKind.DWord); }
     }
