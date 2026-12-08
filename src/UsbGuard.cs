@@ -23,7 +23,7 @@ namespace UsbGuard
 {
     static class AppInfo
     {
-        public const string Version = "1.2.0";
+        public const string Version = "1.2.1";
         public const string Credit = "Win and the Gank";
         public static Icon GetIcon(int size)
         {

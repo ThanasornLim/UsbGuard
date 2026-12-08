@@ -1,6 +1,6 @@
 ﻿# ออก release ใหม่บน GitHub: build -> zip -> SHA-256 -> gh release create
 # ใช้: powershell -ExecutionPolicy Bypass -File tools\release.ps1 -Notes "สิ่งที่เปลี่ยน..."   (เพิ่ม -Draft ถ้ายังไม่อยากประกาศ)
-# ก่อนรัน: แก้ AppInfo.Version ใน src\UsbGuard.cs, ปิด USB Guard, commit + push โค้ดให้เรียบร้อย
+# ก่อนรัน: แก้ AppInfo.Version ใน src\UsbGuard.cs แล้ว commit + push โค้ดให้เรียบร้อย
 param([string]$Notes = "", [string]$NotesFile = "", [switch]$Draft)
 $ErrorActionPreference = "Stop"
 $root = Split-Path $PSScriptRoot -Parent
@@ -15,8 +15,9 @@ cmd /c "gh release view $tag >nul 2>&1"
 if ($LASTEXITCODE -eq 0) { throw "มี release $tag อยู่แล้ว ให้เพิ่มเวอร์ชันใน src\UsbGuard.cs ก่อน" }
 if (git status --porcelain) { throw "มีไฟล์ที่ยังไม่ได้ commit ให้ commit + push ก่อน" }
 
-cmd /c ".\build.bat"; if ($LASTEXITCODE -ne 0) { throw "build ไม่ผ่าน (ปิด USB Guard ก่อนหรือยัง?)" }
-$exe = "dist\UsbGuard.exe"
+# build แยกโฟลเดอร์ release จะได้ไม่ชนกับตัวที่เปิดใช้งานอยู่ใน dist\
+$exe = "dist\release\UsbGuard.exe"
+cmd /c ".\build.bat $exe"; if ($LASTEXITCODE -ne 0) { throw "build ไม่ผ่าน" }
 $v = (Get-Item $exe).VersionInfo.FileVersion
 if ($v -ne $ver) { throw "เวอร์ชันใน exe ($v) ไม่ตรงกับ $ver" }
 
@@ -40,16 +41,16 @@ USB Guard $tag - ป้องกันและล้างไวรัสจา
 https://github.com/ThanasornLim/UsbGuard
 Credit by Win and the Gank
 "@ | Out-File "$stage\อ่านก่อนใช้.txt" -Encoding utf8
-$zip = "dist\UsbGuard-$tag.zip"
+$zip = "dist\release\UsbGuard-$tag.zip"
 Remove-Item $zip -ErrorAction SilentlyContinue
 Compress-Archive -Path $stage -DestinationPath $zip
 
 # SHA-256 ที่ตัวอัปเดตในโปรแกรมใช้ตรวจไฟล์
 $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
-"$hash  UsbGuard.exe" | Out-File "dist\UsbGuard.exe.sha256" -Encoding ascii -NoNewline
+"$hash  UsbGuard.exe" | Out-File "dist\release\UsbGuard.exe.sha256" -Encoding ascii -NoNewline
 Write-Host "SHA-256: $hash"
 
-$ghArgs = @("release", "create", $tag, $exe, "dist\UsbGuard.exe.sha256", $zip, "--title", "USB Guard $tag")
+$ghArgs = @("release", "create", $tag, $exe, "dist\release\UsbGuard.exe.sha256", $zip, "--title", "USB Guard $tag")
 if ($NotesFile) { $ghArgs += @("--notes-file", $NotesFile) } else { $ghArgs += @("--notes", $(if ($Notes) { $Notes } else { "USB Guard $tag" })) }
 if ($Draft) { $ghArgs += "--draft" }
 gh @ghArgs

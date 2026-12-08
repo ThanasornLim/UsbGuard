@@ -37,7 +37,7 @@
 
 ## ออกเวอร์ชันใหม่
 1. แก้ `AppInfo.Version` ใน `src\UsbGuard.cs` แล้ว commit + push
-2. ปิด USB Guard แล้วรัน `tools\release.ps1 -Notes "สิ่งที่เปลี่ยน"`
+2. รัน `tools\release.ps1 -Notes "สิ่งที่เปลี่ยน"` (เปิด USB Guard ค้างไว้ได้ build แยกไว้ที่ `dist\release`)
    สคริปต์จะ build, ทำ zip, คำนวณ SHA-256 และสร้าง GitHub Release ให้
 3. โปรแกรมของผู้ใช้จะเจออัปเดตเองภายในวันนั้น (เช็กวันละครั้ง) แล้วตรวจ SHA-256 ก่อนติดตั้ง
 
