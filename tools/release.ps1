@@ -11,7 +11,8 @@ if ($src -notmatch 'Version = "([0-9.]+)"') { throw "หา AppInfo.Version ไ�
 $ver = $Matches[1]; $tag = "v$ver"
 Write-Host "Release $tag"
 
-if (gh release view $tag 2>$null) { throw "มี release $tag อยู่แล้ว ให้เพิ่มเวอร์ชันใน src\UsbGuard.cs ก่อน" }
+cmd /c "gh release view $tag >nul 2>&1"
+if ($LASTEXITCODE -eq 0) { throw "มี release $tag อยู่แล้ว ให้เพิ่มเวอร์ชันใน src\UsbGuard.cs ก่อน" }
 if (git status --porcelain) { throw "มีไฟล์ที่ยังไม่ได้ commit ให้ commit + push ก่อน" }
 
 cmd /c ".\build.bat"; if ($LASTEXITCODE -ne 0) { throw "build ไม่ผ่าน (ปิด USB Guard ก่อนหรือยัง?)" }
