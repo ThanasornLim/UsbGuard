@@ -963,6 +963,7 @@ namespace UsbGuard
             });
         }
 
+        const string UpdateWait = "กำลังล็อก/ปลดล็อกแฟลชไดรฟ์อยู่ รอให้เสร็จก่อนแล้วค่อยกดอัปเดต";
         public void ShowUpdate(UpdateInfo info)
         {
             var f = new Form { Text = "อัปเดต USB Guard", ClientSize = new Size(560, 480), StartPosition = FormStartPosition.CenterScreen, Font = Font, Icon = Icon,
@@ -990,6 +991,7 @@ namespace UsbGuard
             }
             else go.Click += (s, e) =>
             {
+                if (DriveBusy.AnyChanging) { MessageBox.Show(f, UpdateWait, "อัปเดต", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
                 go.Enabled = later.Enabled = false; skip.Enabled = false; f.ControlBox = false;
                 status.Text = "กำลังดาวน์โหลด... 0%";
                 Async(() =>
@@ -997,6 +999,7 @@ namespace UsbGuard
                     try
                     {
                         string file = Updater.Download(info, p => BeginInvoke(new Action(() => { status.Text = "กำลังดาวน์โหลด... " + p + "%"; })));
+                        if (DriveBusy.AnyChanging) throw new Exception(UpdateWait);   // เริ่มล็อกระหว่างดาวน์โหลด: ห้ามปิดโปรแกรมกลางคัน
                         BeginInvoke(new Action(() => { status.Text = "ตรวจไฟล์ผ่านแล้ว กำลังติดตั้ง..."; }));
                         Log("ดาวน์โหลด " + info.Tag + " และตรวจ SHA-256 ผ่านแล้ว กำลังติดตั้ง");
                         Updater.ApplyAndRestart(file);
