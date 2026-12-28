@@ -23,7 +23,7 @@ namespace UsbGuard
 {
     static class AppInfo
     {
-        public const string Version = "1.2.1";
+        public const string Version = "1.3.0";
         public const string Credit = "Win and the Gank";
         public static Icon GetIcon(int size)
         {
@@ -37,9 +37,14 @@ namespace UsbGuard
         [STAThread]
         static int Main(string[] args)
         {
+            // ล็อก/ปลดล็อกจาก command line (ดู LockCli)
+            if (args.Length >= 2 && (args[0].Equals("/lock", StringComparison.OrdinalIgnoreCase) || args[0].Equals("/unlock", StringComparison.OrdinalIgnoreCase) || args[0].Equals("/lockstatus", StringComparison.OrdinalIgnoreCase)))
+                return LockCli(args);
+
             // โหมดบรรทัดคำสั่ง: UsbGuard.exe /scan <path>  (ใช้ทดสอบ/สแกนโฟลเดอร์ใดก็ได้)
             if (args.Length >= 2 && args[0].Equals("/scan", StringComparison.OrdinalIgnoreCase))
             {
+                if (DriveLock.IsLocked(Path.GetPathRoot(Path.GetFullPath(args[1])))) { Console.WriteLine("ไดรฟ์นี้ล็อกอยู่ ปลดล็อกก่อนสแกน (locked)"); return 2; }
                 var s = new Scanner(Console.WriteLine);
                 var r = s.ScanDrive(args[1], args.Length > 2 && args[2].Equals("/defender", StringComparison.OrdinalIgnoreCase));
                 Console.WriteLine("Threats: " + r.Threats + ", Restored: " + r.Restored);
@@ -69,6 +74,9 @@ namespace UsbGuard
                 var hf = f.ShowHelp(); hf.Activate(); Application.DoEvents(); Thread.Sleep(600); Application.DoEvents();
                 using (var hb = new Bitmap(hf.Width, hf.Height)) { using (var g = Graphics.FromImage(hb)) g.CopyFromScreen(hf.Location, Point.Empty, hf.Size); hb.Save(Path.ChangeExtension(args[1], ".help.png")); }
                 hf.Close();
+                var lf = f.ShowLockWindow(); lf.Activate(); Application.DoEvents(); Thread.Sleep(600); Application.DoEvents();
+                using (var lb = new Bitmap(lf.Width, lf.Height)) { using (var g = Graphics.FromImage(lb)) g.CopyFromScreen(lf.Location, Point.Empty, lf.Size); lb.Save(Path.ChangeExtension(args[1], ".lock.png")); }
+                lf.Close();
                 f.ShowUpdate(new UpdateInfo { Version = new Version(1, 2, 0), Tag = "v1.2.0", Notes = "- เพิ่มระบบอัปเดตอัตโนมัติ\n- แก้ Defender แจ้งไวรัสผิด\n- ไม่จับโปรแกรมที่มีลายเซ็นดิจิทัลถูกต้อง", ExeUrl = "x", Sha256 = "x", PageUrl = "x" });
                 Application.DoEvents(); Thread.Sleep(600); Application.DoEvents();
                 var uf = Application.OpenForms.Cast<Form>().Last();
@@ -93,6 +101,64 @@ namespace UsbGuard
             }
             return 0;
         }
+
+        // /lock X: [/convert]   /unlock X:   /lockstatus X:     (exit 0 = สำเร็จ)
+        // /allowfixed ใช้ทดสอบกับ VHD เท่านั้น (ยังไม่ยอมแตะไดรฟ์ Windows)
+        static int LockCli(string[] args)
+        {
+            Func<string, bool> has = flag => args.Any(a => a.Equals(flag, StringComparison.OrdinalIgnoreCase));
+            bool allowFixed = has("/allowfixed");
+            Action<string> say = Console.WriteLine;
+            try
+            {
+                string root = DriveLock.RequireUsable(args[1], allowFixed);
+                if (args[0].Equals("/lockstatus", StringComparison.OrdinalIgnoreCase))
+                {
+                    say(DriveLock.IsLocked(root) ? "locked" : "unlocked");
+                    return 0;
+                }
+                if (args[0].Equals("/unlock", StringComparison.OrdinalIgnoreCase))
+                {
+                    DriveLock.Unlock(root, allowFixed, say, say);
+                    say("unlocked");
+                    return 0;
+                }
+                if (DriveLock.IsLocked(root)) { say("locked"); return 0; }
+                var fs = DriveLock.Decide(new DriveInfo(root).DriveFormat);
+                if (fs == FsAction.Convert && !has("/convert")) { say("ไดรฟ์เป็น FAT/FAT32 ต้องแปลงเป็น NTFS ก่อน: ใส่ /convert ถ้ายอมให้แปลง (FAT32, use /convert)"); return 1; }
+                if (fs == FsAction.ExFat || fs == FsAction.Unsupported) { say("ล็อกไดรฟ์ชนิดนี้ไม่ได้ ต้อง format เป็น NTFS เอง (unsupported file system)"); return 1; }
+                new Scanner(say).ScanDrive(root, false);
+                if (fs == FsAction.Convert) DriveLock.Convert(root, allowFixed, say, say);
+                DriveLock.Lock(root, allowFixed, say, say);
+                say("locked");
+                return 0;
+            }
+            catch (Exception ex) { say("error: " + ex.Message); return 1; }
+        }
+    }
+
+    // ไดรฟ์ที่กำลังทำงานอยู่: ห้าม สแกน / ล็อก / ปลดล็อก ไดรฟ์เดียวกันซ้อนกัน
+    static class DriveBusy
+    {
+        public const string Locking = "กำลังล็อก...", Unlocking = "กำลังปลดล็อก...", Scanning = "กำลังสแกน...";
+        public class Job { public string Action; public string Detail; }
+        static readonly Dictionary<string, Job> jobs = new Dictionary<string, Job>(StringComparer.OrdinalIgnoreCase);
+        public static Action Changed;
+
+        public static bool TryEnter(string root, string action)
+        {
+            lock (jobs) { if (jobs.ContainsKey(root)) return false; jobs[root] = new Job { Action = action, Detail = action }; }
+            Raise(); return true;
+        }
+        public static void Update(string root, string action, string detail)
+        {
+            lock (jobs) jobs[root] = new Job { Action = action, Detail = detail };
+            Raise();
+        }
+        public static void Leave(string root) { lock (jobs) jobs.Remove(root); Raise(); }
+        public static Job Get(string root) { lock (jobs) { Job j; return jobs.TryGetValue(root, out j) ? j : null; } }
+        public static bool AnyChanging { get { lock (jobs) return jobs.Values.Any(j => j.Action != Scanning); } }
+        static void Raise() { if (Changed != null) Changed(); }
     }
 
     // ======================================================================
@@ -598,7 +664,7 @@ namespace UsbGuard
     // ======================================================================
     class MainForm : Form
     {
-        const int WM_DEVICECHANGE = 0x0219, DBT_DEVICEARRIVAL = 0x8000, DBT_DEVTYP_VOLUME = 2;
+        const int WM_DEVICECHANGE = 0x0219, DBT_DEVICEARRIVAL = 0x8000, DBT_DEVICEREMOVECOMPLETE = 0x8004, DBT_DEVTYP_VOLUME = 2;
         readonly NotifyIcon tray = new NotifyIcon();
         readonly RichTextBox logBox = new RichTextBox();
         readonly Toggle chkStartup = new Toggle(), chkWsh = new Toggle(), chkDefender = new Toggle();
@@ -672,13 +738,14 @@ namespace UsbGuard
             // ---------- เนื้อหา ----------
             var body = new Panel { Dock = DockStyle.Fill, Padding = new Padding(24, 20, 24, 12), BackColor = Theme.Bg };
 
-            // การ์ดปุ่มหลัก 4 ใบ
-            var cards = new TableLayoutPanel { Dock = DockStyle.Top, Height = 132, ColumnCount = 4, RowCount = 1, BackColor = Theme.Bg };
-            for (int i = 0; i < 4; i++) cards.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 25f));
-            cards.Controls.Add(Card("", "สแกนแฟลชไดรฟ์", "ตรวจและล้างทุกตัวที่เสียบอยู่", Theme.Primary, (s, e) => ScanAllAsync()), 0, 0);
-            cards.Controls.Add(Card("", "เลือกโฟลเดอร์สแกน", "เลือกไดรฟ์หรือโฟลเดอร์เอง", Theme.Primary, (s, e) => PickAndScan()), 1, 0);
+            // การ์ดปุ่มหลัก 5 ใบ
+            var cards = new TableLayoutPanel { Dock = DockStyle.Top, Height = 144, ColumnCount = 5, RowCount = 1, BackColor = Theme.Bg };
+            for (int i = 0; i < 5; i++) cards.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 20f));
+            cards.Controls.Add(Card("", "สแกนแฟลชไดรฟ์", "ตรวจและล้าง ทุกตัวที่เสียบอยู่", Theme.Primary, (s, e) => ScanAllAsync()), 0, 0);
+            cards.Controls.Add(Card("", "เลือกโฟลเดอร์สแกน", "เลือกไดรฟ์ หรือโฟลเดอร์เอง", Theme.Primary, (s, e) => PickAndScan()), 1, 0);
             cards.Controls.Add(Card("", "ตรวจและล้างเครื่อง", "ไวรัส โฆษณา โปรแกรมแปลกๆ", Theme.Primary, (s, e) => CheckPcAsync()), 2, 0);
-            cards.Controls.Add(Card("", "ไฟล์ที่ถูกกักกัน", "ดู/กู้คืนไฟล์ที่จับได้", Theme.Primary, (s, e) => { Directory.CreateDirectory(Scanner.QuarantineDir); Process.Start("explorer.exe", Scanner.QuarantineDir); }), 3, 0);
+            cards.Controls.Add(Card("", "ไฟล์ที่ถูกกักกัน", "ดู/กู้คืนไฟล์ที่จับได้", Theme.Primary, (s, e) => { Directory.CreateDirectory(Scanner.QuarantineDir); Process.Start("explorer.exe", Scanner.QuarantineDir); }), 3, 0);
+            cards.Controls.Add(Card("\uE72E", "ล็อกแฟลชไดรฟ์", "กันไวรัสเขียนลงไดรฟ์", Theme.Primary, (s, e) => ShowLockWindow()), 4, 0);
 
             // แถวล่าง: ตั้งค่า (ซ้าย) + กิจกรรม (ขวา)
             var lower = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, BackColor = Theme.Bg, Padding = new Padding(0, 14, 0, 0) };
@@ -726,12 +793,19 @@ namespace UsbGuard
             menu.Items.Add("เปิดหน้าต่าง", null, (s, e) => ShowMain());
             menu.Items.Add("สแกนและล้างแฟลชไดรฟ์ทั้งหมด", null, (s, e) => ScanAllAsync());
             menu.Items.Add("ตรวจและล้างเครื่อง", null, (s, e) => { ShowMain(); CheckPcAsync(); });
+            menu.Items.Add("ล็อก / ปลดล็อกแฟลชไดรฟ์", null, (s, e) => ShowLockWindow());
             menu.Items.Add("วิธีใช้", null, (s, e) => ShowHelp());
             menu.Items.Add("เกี่ยวกับ", null, (s, e) => ShowAbout());
             menu.Items.Add("-");
-            menu.Items.Add("ปิดโปรแกรม (หยุดป้องกัน)", null, (s, e) => { reallyExit = true; Close(); });
+            menu.Items.Add("ปิดโปรแกรม (หยุดป้องกัน)", null, (s, e) =>
+            {
+                if (DriveBusy.AnyChanging) { MessageBox.Show("กำลังล็อก/ปลดล็อกแฟลชไดรฟ์อยู่ รอให้เสร็จก่อนแล้วค่อยปิด", "USB Guard", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
+                reallyExit = true; Close();
+            });
             tray.Icon = AppInfo.GetIcon(SystemInformation.SmallIconSize.Width); tray.Text = "USB Guard - กำลังป้องกันอยู่"; tray.ContextMenuStrip = menu; tray.Visible = true;
             tray.DoubleClick += (s, e) => ShowMain();
+
+            DriveBusy.Changed = RefreshLockWindow;
 
             Load += (s, e) =>
             {
@@ -780,14 +854,16 @@ namespace UsbGuard
         };
         static readonly string[][] HelpButtons = {
             new[] { "\uE88E", "สแกนแฟลชไดรฟ์", "ปกติไม่ต้องกด เพราะโปรแกรมสแกนให้เองทันทีที่เสียบ", "ใช้เมื่ออยากตรวจซ้ำแฟลชไดรฟ์ที่เสียบอยู่" },
+            new[] { "\uE72E", "ล็อกแฟลชไดรฟ์", "กด \"ล็อก\" ก่อนเอาไปเสียบเครื่องอื่น ไวรัสจะเขียนลงไดรฟ์ไม่ได้ (เปิดอ่านและก๊อปออกได้ปกติ)", "กลับมาแล้วกด \"ปลดล็อก\" โปรแกรมจะสแกนให้อีกรอบ" },
             new[] { "\uE838", "เลือกโฟลเดอร์สแกน", "เลือกไดรฟ์หรือโฟลเดอร์ใดก็ได้มาตรวจเอง", "เช่น ไฟล์ที่ก๊อปจากแฟลชไดรฟ์มาไว้ในเครื่องแล้ว" },
             new[] { "\uE7F4", "ตรวจและล้างเครื่อง", "กดเมื่อเครื่องดูแปลกๆ: โฆษณาเด้ง หน้าแรกเปลี่ยน เครื่องช้า", "ใช้เวลาไม่ถึง 10 วินาที แล้วสรุปผลให้ดู" },
-            new[] { "\uE72E", "ไฟล์ที่ถูกกักกัน", "ไฟล์ที่จับได้ไม่ได้ถูกลบทิ้ง แต่ย้ายมาเก็บไว้ที่นี่", "ถ้าจับผิด ก๊อปกลับไปแล้วลบ .quarantine ท้ายชื่อออก" },
+            new[] { "\uE7B8", "ไฟล์ที่ถูกกักกัน", "ไฟล์ที่จับได้ไม่ได้ถูกลบทิ้ง แต่ย้ายมาเก็บไว้ที่นี่", "ถ้าจับผิด ก๊อปกลับไปแล้วลบ .quarantine ท้ายชื่อออก" },
             new[] { "\uE7E8", "เปิดเองตอนเปิดเครื่อง", "ป้องกันตลอดเวลาโดยไม่ต้องเปิดเอง", "แนะนำให้เปิดไว้" },
             new[] { "\uE756", "บล็อกไฟล์สคริปต์ .vbs / .js", "ต่อให้เผลอกดไฟล์ไวรัส ก็รันไม่ได้", "คนทั่วไปแทบไม่ได้ใช้ไฟล์ประเภทนี้ แนะนำให้เปิดไว้" },
             new[] { "\uE83D", "ตรวจซ้ำด้วย Windows Defender", "ให้ Defender ตรวจอีกรอบ เพื่อจับไวรัสชนิดอื่นเพิ่ม", "ช้าลงเล็กน้อยถ้าแฟลชไดรฟ์มีไฟล์เยอะ" },
         };
         static readonly string[][] HelpTips = {
+            new[] { "\uE72E", "การล็อกไดรฟ์กันได้แค่ไหน", "กันไวรัสทั่วไปได้ แต่โปรแกรมสิทธิ์ admin ที่ตั้งใจแก้สิทธิ์ หรือการ format ยังผ่านได้ และ Mac / Linux อาจไม่สนใจการล็อก", "ถ้าต้องกันแบบเด็ดขาด ต้องใช้แฟลชไดรฟ์ที่มีสวิตช์ป้องกันการเขียน" },
             new[] { "\uE8A7", "กด X = ย่อเก็บ ยังป้องกันอยู่", "โปรแกรมจะไปอยู่ที่ไอคอนโล่มุมขวาล่าง", "ถ้าจะปิดจริง คลิกขวาที่ไอคอนโล่ แล้วเลือก \"ปิดโปรแกรม\"" },
             new[] { "\uE916", "ตอนสแกน อย่าเพิ่งเปิดไฟล์ในแฟลชไดรฟ์", "รอแจ้งเตือนมุมขวาล่างก่อน ใช้เวลาไม่กี่วินาที", "" },
             new[] { "\uE7BA", "โปรแกรม portable จะถูกหยุด", "โปรแกรมที่รันจากแฟลชไดรฟ์โดยตรงจะถูกหยุด เพราะไวรัสก็รันแบบนี้", "ให้ก๊อปมาไว้ในเครื่องก่อน แล้วค่อยเปิด" },
@@ -1119,8 +1195,9 @@ namespace UsbGuard
         {
             var p = new RoundPanel { Dock = DockStyle.Fill, Margin = new Padding(6), Cursor = Cursors.Hand, Padding = new Padding(18, 16, 12, 12) };
             var ic = new Label { Text = iconFont != null ? glyph : "●", Font = new Font(iconFont ?? uiFont, 20f), ForeColor = accent, AutoSize = true, Location = new Point(18, 16), BackColor = Color.White };
-            var t = new Label { Text = title, Font = new Font(uiFont, 11.5f, FontStyle.Bold), ForeColor = Theme.Text, AutoSize = true, Location = new Point(16, 56), BackColor = Color.White };
-            var d = new Label { Text = desc, Font = new Font(uiFont, 9f), ForeColor = Theme.Muted, AutoSize = true, Location = new Point(17, 84), BackColor = Color.White };
+            var t = new Label { Text = title, Font = new Font(uiFont, 11f, FontStyle.Bold), ForeColor = Theme.Text, AutoSize = true, Location = new Point(14, 56), BackColor = Color.White };
+            var d = new Label { Text = desc, Font = new Font(uiFont, 9f), ForeColor = Theme.Muted, AutoSize = false, Location = new Point(15, 84), BackColor = Color.White };
+            p.Resize += (s, e) => d.Size = new Size(Math.Max(10, p.Width - 24), Math.Max(10, p.Height - 90));   // ให้ข้อความตัดบรรทัด ไม่โดนตัดหาย
             p.Controls.AddRange(new Control[] { ic, t, d });
             EventHandler enter = (s, e) => { p.Hover = true; p.Invalidate(); };
             EventHandler leave = (s, e) => { if (!p.ClientRectangle.Contains(p.PointToClient(Cursor.Position))) { p.Hover = false; p.Invalidate(); } };
@@ -1163,6 +1240,7 @@ namespace UsbGuard
 
         protected override void WndProc(ref Message m)
         {
+            if (m.Msg == WM_DEVICECHANGE && m.WParam.ToInt32() == DBT_DEVICEREMOVECOMPLETE) RefreshLockWindow();
             if (m.Msg == WM_DEVICECHANGE && m.WParam.ToInt32() == DBT_DEVICEARRIVAL && m.LParam != IntPtr.Zero)
             {
                 int type = System.Runtime.InteropServices.Marshal.ReadInt32(m.LParam, 4);
@@ -1173,8 +1251,7 @@ namespace UsbGuard
                         if ((mask & (1 << i)) != 0)
                         {
                             string drive = ((char)('A' + i)) + ":\\";
-                            Notify("กำลังตรวจแฟลชไดรฟ์ " + drive.TrimEnd('\\') + " ...", "รอสักครู่ อย่าเพิ่งเปิดไฟล์ในแฟลชไดรฟ์", false);
-                            Async(() => ScanOne(drive));
+                            Async(() => OnArrival(drive));
                         }
                 }
             }
@@ -1191,10 +1268,44 @@ namespace UsbGuard
             });
         }
 
+        static void WaitReady(string root)
+        {
+            for (int i = 0; i < 20; i++) { try { if (new DriveInfo(root).IsReady) break; } catch { } Thread.Sleep(250); }
+        }
+
+        void OnArrival(string drive)
+        {
+            if (DriveBusy.Get(drive) != null) return;   // การแปลงเป็น NTFS ทำให้ไดรฟ์ "เสียบใหม่" ได้
+            WaitReady(drive);
+            if (!DriveLock.IsLocked(drive)) Notify("กำลังตรวจแฟลชไดรฟ์ " + drive.TrimEnd('\\') + " ...", "รอสักครู่ อย่าเพิ่งเปิดไฟล์ในแฟลชไดรฟ์", false);
+            ScanOne(drive);
+            RefreshLockWindow();
+        }
+
+        // ไดรฟ์ล็อกอยู่สแกนไม่ได้ (ย้ายไฟล์ไปกักกันไม่ได้) -> บอกสถานะแทน
+        void ShowLocked(string root)
+        {
+            string dn = root.TrimEnd('\\');
+            Log(dn + " ล็อกอยู่ ไม่ต้องสแกน");
+            SetStatus(Status.Safe, dn + " ล็อกอยู่", "ไวรัสเขียนลงไดรฟ์ไม่ได้ · กด \"ล็อกแฟลชไดรฟ์\" ถ้าจะปลดล็อก");
+            if (IsHandleCreated) BeginInvoke(new Action(() => Toast.Show("แฟลชไดรฟ์ " + dn + " ล็อกอยู่", "กดตรงนี้ถ้าจะปลดล็อก", 0, uiFont, () => ShowLockWindow())));
+        }
+
         void ScanOne(string root)
         {
-            // รอไดรฟ์พร้อม
-            for (int i = 0; i < 20; i++) { try { if (new DriveInfo(root).IsReady) break; } catch { } Thread.Sleep(250); }
+            WaitReady(root);
+            if (!DriveBusy.TryEnter(root, DriveBusy.Scanning)) return;
+            try
+            {
+                if (DriveLock.IsLocked(root)) ShowLocked(root);
+                else ScanCore(root);
+            }
+            finally { DriveBusy.Leave(root); }
+        }
+
+        // ผู้เรียกต้องจอง DriveBusy ของไดรฟ์นี้ไว้แล้ว
+        ScanResult ScanCore(string root, bool quietWhenClean = false)
+        {
             Cancel.Requested = false;
             SetStatus(Status.Busy, "กำลังสแกน " + root.TrimEnd('\\') + " ...", null);
             AddCount(pc.CleanPc()); // หยุดไวรัสที่อาจรันอยู่ก่อน
@@ -1205,20 +1316,253 @@ namespace UsbGuard
             if (r.Cancelled)
             {
                 SetStatus(Status.Warn, "ยกเลิกการสแกน " + root.TrimEnd('\\') + " แล้ว", "ยังตรวจไม่ครบ แนะนำให้กด \"สแกนแฟลชไดรฟ์\" ใหม่ก่อนเปิดไฟล์");
-                return;
+                return r;
             }
             if (r.Threats > 0) SetStatus(Status.Warn, "พบไวรัสใน " + root.TrimEnd('\\') + " และล้างแล้ว", "กักกัน " + r.Threats + " ไฟล์ · กู้ไฟล์ที่ถูกซ่อนกลับมา " + r.Restored + " รายการ");
             else SetStatus(Status.Safe, root.TrimEnd('\\') + " ปลอดภัย", r.Restored > 0 ? "กู้ไฟล์ที่ถูกซ่อนกลับมา " + r.Restored + " รายการ" : "ไม่พบสิ่งผิดปกติ · กำลังป้องกันอยู่");
             string dn = root.TrimEnd('\\');
             if (r.Threats > 0) Notify("เจอไวรัสในแฟลชไดรฟ์ " + dn + " แต่ไม่ต้องห่วง!",
                 "เราจัดการให้เรียบร้อยแล้ว กักไวรัสไว้ " + r.Threats + " ไฟล์" + (r.Restored > 0 ? " และกู้ไฟล์ที่โดนซ่อนกลับมาให้ " + r.Restored + " รายการ" : "") + "\nเปิดใช้งานแฟลชไดรฟ์ต่อได้เลย", true);
-            else Notify("แฟลชไดรฟ์ " + dn + " ปลอดภัย ใช้งานได้เลย", r.Restored > 0 ? "กู้ไฟล์ที่โดนซ่อนกลับมาให้ " + r.Restored + " รายการ" : "ตรวจแล้ว ไม่พบไวรัส", false);
+            else if (!quietWhenClean) Notify("แฟลชไดรฟ์ " + dn + " ปลอดภัย ใช้งานได้เลย", r.Restored > 0 ? "กู้ไฟล์ที่โดนซ่อนกลับมาให้ " + r.Restored + " รายการ" : "ตรวจแล้ว ไม่พบไวรัส", false);
+            return r;
         }
 
         void PickAndScan()
         {
             using (var d = new FolderBrowserDialog { Description = "เลือกไดรฟ์หรือโฟลเดอร์ที่จะสแกน" })
-                if (d.ShowDialog(this) == DialogResult.OK) { string p = d.SelectedPath; Async(() => new Scanner(Log).ScanDrive(p, chkDefender.Checked)); }
+                if (d.ShowDialog(this) == DialogResult.OK) { string p = d.SelectedPath; Async(() => ScanPicked(p)); }
+        }
+
+        void ScanPicked(string path)
+        {
+            string root = Path.GetPathRoot(Path.GetFullPath(path));
+            if (DriveLock.IsLocked(root))
+            {
+                BeginInvoke(new Action(() => MessageBox.Show(this, "ไดรฟ์ " + root.TrimEnd('\\') + " ล็อกอยู่ จึงสแกนไม่ได้\nถ้าจะสแกน ให้ปลดล็อกก่อน", "USB Guard", MessageBoxButtons.OK, MessageBoxIcon.Information)));
+                return;
+            }
+            bool removable = false;
+            try { removable = new DriveInfo(root).DriveType == DriveType.Removable; } catch (ArgumentException) { }   // โฟลเดอร์ในเครือข่าย
+            if (removable && !DriveBusy.TryEnter(root, DriveBusy.Scanning)) { Log("ไดรฟ์ " + root.TrimEnd('\\') + " กำลังทำงานอยู่ รอให้เสร็จก่อน"); return; }
+            try { new Scanner(Log).ScanDrive(path, chkDefender.Checked); }
+            finally { if (removable) DriveBusy.Leave(root); }
+        }
+
+        // ---------- ล็อก / ปลดล็อกแฟลชไดรฟ์ ----------
+        class DriveRow { public string Root, Name, Size, Fs; public bool Locked; }
+        const string PreLockScan = "กำลังสแกนหาไวรัสก่อนล็อก...";
+        Form lockForm;
+        FlowLayoutPanel lockList;
+        List<DriveRow> lockRows = new List<DriveRow>();                  // ใช้บน UI thread เท่านั้น
+        readonly Dictionary<string, string> lockNotes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        int lockSeq;
+
+        public Form ShowLockWindow()
+        {
+            if (lockForm != null && !lockForm.IsDisposed)
+            {
+                lockForm.Show(); lockForm.WindowState = FormWindowState.Normal; lockForm.Activate();
+                RefreshLockWindow(); return lockForm;
+            }
+            var f = new Form { Text = "ล็อกแฟลชไดรฟ์", ClientSize = new Size(620, 480), MinimumSize = new Size(560, 380), StartPosition = FormStartPosition.CenterScreen,
+                Font = Font, Icon = Icon, BackColor = Theme.Bg, MaximizeBox = false };
+            var intro = new Label { Dock = DockStyle.Top, Height = 72, Padding = new Padding(22, 16, 22, 0), ForeColor = Theme.Text, Font = new Font(uiFont, 10.5f),
+                Text = "กด \"ล็อก\" ก่อนออกจากบ้าน ไวรัสในเครื่องอื่นจะเขียนลงแฟลชไดรฟ์ไม่ได้ กลับมาแล้วกด \"ปลดล็อก\"" };
+            var limit = new Label { Dock = DockStyle.Bottom, Height = 58, Padding = new Padding(22, 4, 22, 8), ForeColor = Theme.Muted, Font = new Font(uiFont, 8.75f),
+                Text = "กันไวรัสทั่วไปได้ แต่ไม่ใช่การป้องกันเด็ดขาด: โปรแกรมที่ตั้งใจแก้สิทธิ์ หรือการ format ยังทำได้ และ Mac / Linux อาจไม่สนใจการล็อก" };
+            lockList = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true, BackColor = Theme.Bg, Padding = new Padding(20, 4, 20, 4) };
+            f.Controls.Add(lockList); f.Controls.Add(limit); f.Controls.Add(intro);
+            f.Resize += (s, e) => RenderLockRows();
+            lockForm = f;
+            f.Show(); f.Activate();
+            RefreshLockWindow();
+            return f;
+        }
+
+        void RefreshLockWindow()
+        {
+            if (!IsHandleCreated) return;
+            if (InvokeRequired) { BeginInvoke(new Action(RefreshLockWindow)); return; }
+            if (lockForm == null || lockForm.IsDisposed) return;
+            if (preview)
+            {
+                // ข้อมูลตัวอย่างสำหรับ /uipreview ไม่อ่านไดรฟ์จริง
+                lockRows = new List<DriveRow> {
+                    new DriveRow { Root = "E:\\", Name = "WORK", Size = "14.9 GB", Fs = "FAT32" },
+                    new DriveRow { Root = "F:\\", Name = "BACKUP", Size = "58.6 GB", Fs = "NTFS", Locked = true } };
+                RenderLockRows(); return;
+            }
+            int seq = ++lockSeq;
+            var cached = lockRows.ToList();
+            Async(() =>
+            {
+                var rows = ReadDriveRows(cached);
+                BeginInvoke(new Action(() =>
+                {
+                    if (seq != lockSeq) return;
+                    lockRows = rows;
+                    foreach (var k in lockNotes.Keys.ToList())
+                        if (!rows.Any(r => r.Root.Equals(k, StringComparison.OrdinalIgnoreCase))) lockNotes.Remove(k);
+                    RenderLockRows();
+                }));
+            });
+        }
+
+        static List<DriveRow> ReadDriveRows(List<DriveRow> cached)
+        {
+            var rows = new List<DriveRow>();
+            foreach (var d in DriveInfo.GetDrives())
+            {
+                var job = DriveBusy.Get(d.Name);
+                var old = cached.FirstOrDefault(r => r.Root == d.Name);
+                try
+                {
+                    if (d.DriveType != DriveType.Removable) continue;
+                    if (d.IsReady)
+                    {
+                        // ระหว่างล็อกยังไม่ตรวจผ่าน จึงยังไม่ขึ้นว่า "ล็อกอยู่"
+                        rows.Add(new DriveRow { Root = d.Name, Name = d.VolumeLabel, Size = (d.TotalSize / 1073741824.0).ToString("0.0") + " GB", Fs = d.DriveFormat,
+                            Locked = (job == null || job.Action != DriveBusy.Locking) && DriveLock.IsLocked(d.Name) });
+                        continue;
+                    }
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+                if (job != null && old != null) rows.Add(old);   // กำลังแปลงไดรฟ์ หายไปชั่วคราว
+            }
+            return rows;
+        }
+
+        void RenderLockRows()
+        {
+            if (lockForm == null || lockForm.IsDisposed) return;
+            lockList.SuspendLayout();
+            foreach (Control c in lockList.Controls.Cast<Control>().ToList()) { lockList.Controls.Remove(c); c.Dispose(); }
+            int w = lockList.ClientSize.Width - lockList.Padding.Horizontal - 4;
+            if (lockRows.Count == 0)
+                lockList.Controls.Add(new Label { Text = "เสียบแฟลชไดรฟ์ก่อน", Font = new Font(uiFont, 14f, FontStyle.Bold), ForeColor = Theme.Muted, TextAlign = ContentAlignment.MiddleCenter, Size = new Size(w, 160) });
+            foreach (var row in lockRows) lockList.Controls.Add(LockRow(row, w));
+            lockList.ResumeLayout();
+        }
+
+        Control LockRow(DriveRow row, int width)
+        {
+            var job = DriveBusy.Get(row.Root);
+            var p = new RoundPanel { Width = width, Height = 112, Margin = new Padding(0, 0, 0, 10) };
+            int tw = width - 196;
+            var title = new Label { Text = row.Root.TrimEnd('\\') + "  " + (string.IsNullOrEmpty(row.Name) ? "แฟลชไดรฟ์" : row.Name), Font = new Font(uiFont, 12.5f, FontStyle.Bold), ForeColor = Theme.Text,
+                Bounds = new Rectangle(16, 10, tw, 28), AutoEllipsis = true, BackColor = Color.White };
+            var state = new Label { Text = (row.Locked ? "ล็อกอยู่" : "ปลดล็อกอยู่") + "  ·  " + row.Size + "  ·  " + row.Fs, ForeColor = row.Locked ? Theme.Safe : Theme.Muted,
+                Font = new Font(uiFont, 9.5f, row.Locked ? FontStyle.Bold : FontStyle.Regular), Bounds = new Rectangle(17, 40, tw, 22), BackColor = Color.White };
+            string note;
+            if (job != null) note = job.Detail;
+            else if (!lockNotes.TryGetValue(row.Root, out note)) note = "";
+            var info = new Label { Text = note, Font = new Font(uiFont, 9f), ForeColor = Theme.Primary, Bounds = new Rectangle(17, 64, tw, 40), BackColor = Color.White };
+            var go = PrimaryButton(job != null ? job.Action : row.Locked ? "ปลดล็อก" : "ล็อก");
+            go.Font = new Font(uiFont, job != null ? 10f : 14f, FontStyle.Bold);
+            go.Bounds = new Rectangle(width - 166, 24, 150, 56);
+            go.Enabled = job == null;
+            if (job != null) go.BackColor = Theme.Border;
+            string root = row.Root; bool locked = row.Locked;
+            go.Click += (s, e) => StartLockJob(root, !locked);
+            p.Controls.AddRange(new Control[] { title, state, info, go });
+            if (job != null && (job.Action == DriveBusy.Scanning || job.Detail == PreLockScan))
+            {
+                var cancel = new LinkLabel { Text = "ยกเลิกการสแกน", AutoSize = true, Location = new Point(width - 140, 86), LinkColor = Theme.Muted, BackColor = Color.White, Font = new Font(uiFont, 8.75f) };
+                cancel.Click += (s, e) => { Cancel.Requested = true; cancel.Enabled = false; };
+                p.Controls.Add(cancel);
+            }
+            return p;
+        }
+
+        void StartLockJob(string root, bool locking)
+        {
+            if (!DriveBusy.TryEnter(root, locking ? DriveBusy.Locking : DriveBusy.Unlocking)) return;
+            lockNotes.Remove(root);
+            Async(() =>
+            {
+                string note = null;
+                try { note = locking ? DoLock(root) : DoUnlock(root); }
+                catch (Exception ex)
+                {
+                    string dn = root.TrimEnd('\\'), what = locking ? "ล็อก " : "ปลดล็อก ";
+                    note = what + "ไม่สำเร็จ";
+                    Log("ผิดพลาด: " + what + dn + " ไม่สำเร็จ: " + ex.Message);
+                    SetStatus(Status.Warn, what + dn + " ไม่สำเร็จ", "ดูรายละเอียดในหน้าต่างที่ขึ้นมา");
+                    Say(ex.Message);
+                }
+                finally
+                {
+                    BeginInvoke(new Action(() => { if (note != null) lockNotes[root] = note; DriveBusy.Leave(root); }));
+                }
+            });
+        }
+
+        // ข้อความในหน้าต่าง (เรียกจาก thread ไหนก็ได้)
+        void Say(string text)
+        {
+            BeginInvoke(new Action(() => MessageBox.Show(Owner4Dialog(), text, "ล็อกแฟลชไดรฟ์", MessageBoxButtons.OK, MessageBoxIcon.Information)));
+        }
+        IWin32Window Owner4Dialog() { return lockForm != null && !lockForm.IsDisposed ? (IWin32Window)lockForm : this; }
+
+        // เปลี่ยนขั้นตอนที่โชว์ ทั้งในหน้าต่างล็อกและหน้าหลัก
+        void Step(string root, string action, string detail)
+        {
+            DriveBusy.Update(root, action, detail);
+            BeginInvoke(new Action(() => { if (busy) { lblStep.Text = "▸ " + detail; btnCancel.Visible = false; } }));
+        }
+
+        string DoLock(string root)
+        {
+            string dn = root.TrimEnd('\\');
+            if (DriveLock.IsLocked(root)) return "ล็อกอยู่แล้ว";
+            var fs = DriveLock.Decide(new DriveInfo(root).DriveFormat);
+            if (fs == FsAction.ExFat)
+            {
+                Say("แฟลชไดรฟ์ " + dn + " เป็นแบบ exFAT ซึ่งล็อกไม่ได้ และแปลงเป็น NTFS ตรงๆ ไม่ได้\n\nถ้าต้องการล็อก:\n1. ก๊อปไฟล์ทั้งหมดไปไว้ในเครื่อง\n2. คลิกขวาที่ไดรฟ์ > Format > เลือก NTFS (ไฟล์ในไดรฟ์จะถูกลบ)\n3. ก๊อปไฟล์กลับ แล้วกดล็อก");
+                return "ยังไม่ได้ล็อก (exFAT)";
+            }
+            if (fs == FsAction.Unsupported)
+            {
+                Say("แฟลชไดรฟ์ " + dn + " เป็นระบบไฟล์ที่ล็อกไม่ได้ (ต้องเป็น NTFS, FAT32 หรือ FAT)");
+                return "ยังไม่ได้ล็อก";
+            }
+
+            DriveBusy.Update(root, DriveBusy.Locking, PreLockScan);
+            var scan = ScanCore(root, true);
+            if (scan.Cancelled) return "ยกเลิกการสแกนแล้ว ยังไม่ได้ล็อก";
+
+            if (fs == FsAction.Convert)
+            {
+                bool yes = (bool)Invoke(new Func<bool>(() => MessageBox.Show(Owner4Dialog(),
+                    "แฟลชไดรฟ์ " + dn + " ต้องแปลงเป็น NTFS ก่อนถึงจะล็อกได้ (ไม่ใช่การ format ไฟล์ไม่ถูกลบ)\n\n" +
+                    "• ควรมีสำรองไฟล์สำคัญไว้ก่อน\n• ห้ามถอดแฟลชไดรฟ์ระหว่างแปลง\n• แปลงแล้วย้อนกลับไม่ได้ ปลดล็อกแล้วก็ยังเป็น NTFS\n" +
+                    "• ทีวี เครื่องเสียงรถ กล้อง บางรุ่นจะใช้ไม่ได้ และเครื่อง Mac จะเขียนไฟล์ลงไดรฟ์ไม่ได้\n\nแปลงแล้วล็อกเลยไหม?",
+                    "ล็อกแฟลชไดรฟ์ " + dn, MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.Yes));
+                if (!yes) { SetStatus(Status.Safe, null, null); return "ยังไม่ได้ล็อก"; }
+            }
+
+            SetStatus(Status.Busy, "กำลังล็อก " + dn + " ...", "อย่าถอดแฟลชไดรฟ์จนกว่าจะเสร็จ");
+            Action<string> step = text => Step(root, DriveBusy.Locking, text);
+            step("กำลังล็อก...");
+            if (fs == FsAction.Convert) DriveLock.Convert(root, false, step, Log);
+            DriveLock.Lock(root, false, step, Log);
+
+            Log(dn + " ล็อกแล้ว (ตรวจแล้วว่าเขียนไม่ได้)");
+            SetStatus(Status.Safe, dn + " ล็อกแล้ว", "ถอดไปใช้ข้างนอกได้เลย กลับมาแล้วกดปลดล็อก");
+            return "ล็อกแล้ว ถอดไปใช้ข้างนอกได้เลย";
+        }
+
+        string DoUnlock(string root)
+        {
+            string dn = root.TrimEnd('\\');
+            SetStatus(Status.Busy, "กำลังปลดล็อก " + dn + " ...", "อย่าถอดแฟลชไดรฟ์จนกว่าจะเสร็จ");
+            DriveLock.Unlock(root, false, text => Step(root, DriveBusy.Unlocking, text), Log);
+            Log(dn + " ปลดล็อกแล้ว");
+            DriveBusy.Update(root, DriveBusy.Scanning, "ปลดล็อกแล้ว กำลังสแกนหาไวรัส...");
+            var r = ScanCore(root);
+            if (r.Cancelled) return "ปลดล็อกแล้ว แต่ยังสแกนไม่ครบ";
+            return r.Threats > 0 ? "ปลดล็อกแล้ว เจอไวรัส " + r.Threats + " ไฟล์ และกักไว้ให้แล้ว" : "ปลดล็อกแล้ว ใช้งานได้ตามปกติ";
         }
 
         void Async(Action a) { ThreadPool.QueueUserWorkItem(_ => { try { a(); } catch (Exception ex) { Log("ผิดพลาด: " + ex.Message); } }); }
