@@ -41,6 +41,15 @@ function Start-Guard([string]$path, [string]$arguments) {
     if (-not $p.WaitForExit(60000)) { $p.Kill(); throw "ตัวแรกไม่ยอมปิด: $path $arguments" }
     return $p.ExitCode
 }
+# Get-MpPreference บนเครื่อง CI ที่เพิ่งบูตบางครั้งยังไม่ตอบ: รอจนได้ค่าจริง
+function Get-Pua {
+    for ($i = 0; $i -lt 30; $i++) {
+        $v = (Get-MpPreference -ErrorAction SilentlyContinue).PUAProtection
+        if ($null -ne $v) { return $v }
+        Start-Sleep 2
+    }
+    return "อ่านไม่ได้"
+}
 function Policy-Snapshot {
     $items = @(
         @("HKCU:\Software\Microsoft\Windows\CurrentVersion\Policies\Explorer", "NoDriveTypeAutoRun"),
@@ -51,7 +60,7 @@ function Policy-Snapshot {
         @("HKCU:\Software\Microsoft\Windows Script Host\Settings", "Enabled"),
         @("HKLM:\Software\Microsoft\Windows Script Host\Settings", "Enabled"))
     $text = $items | ForEach-Object { "$($_[0])|$($_[1])=" + (Get-ItemProperty -Path $_[0] -Name $_[1] -ErrorAction SilentlyContinue).($_[1]) }
-    return ($text -join ";") + ";PUA=" + (Get-MpPreference -ErrorAction SilentlyContinue).PUAProtection
+    return ($text -join ";") + ";PUA=" + (Get-Pua)
 }
 function Check-Footprint([string]$when) {
     Check "$when : ไม่มี task UsbGuard" (-not (Get-ScheduledTask -TaskName "UsbGuard" -ErrorAction SilentlyContinue))
