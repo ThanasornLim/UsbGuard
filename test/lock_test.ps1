@@ -9,7 +9,7 @@ $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdenti
 if (-not $admin) { Write-Host "ต้องรันแบบ Administrator"; exit 2 }
 
 $root = Split-Path $PSScriptRoot -Parent
-$work = Join-Path $env:TEMP ("UsbGuardLockTest_" + [Guid]::NewGuid().ToString("N"))
+$work = Join-Path $env:ProgramData ("UsbGuardLockTest_" + [Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory $work | Out-Null
 $script:failed = 0
 $script:vhds = @()
@@ -48,6 +48,7 @@ function Guard([string[]]$a) {
     $p = Start-Process $script:Exe -ArgumentList $a -Wait -PassThru -NoNewWindow -RedirectStandardOutput $o
     $text = [string](Get-Content $o -Raw -ErrorAction SilentlyContinue)
     Write-Host "  > UsbGuard $a  (exit $($p.ExitCode))"
+    if ($p.ExitCode -ne 0 -and $text) { Write-Host "        $($text.Trim())" }
     return @{ Code = $p.ExitCode; Text = $text }
 }
 function Status([string]$drive) { return (Guard @("/lockstatus", $drive, "/allowfixed")).Text.Trim() }
