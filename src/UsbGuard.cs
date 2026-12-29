@@ -765,7 +765,7 @@ namespace UsbGuard
             chkDefender.Checked = GetSetting("Defender", 1) == 1;
             chkDefender.CheckedChanged += (s, e) => SaveSetting("Defender", chkDefender.Checked ? 1 : 0);
             setFlow.Controls.Add(SettingRow(chkDefender, "ตรวจซ้ำด้วย Windows Defender", "จับไวรัสชนิดอื่นเพิ่ม แต่ช้าลงเล็กน้อย"));
-            var links = new FlowLayoutPanel { AutoSize = true, Margin = new Padding(0, 14, 0, 0), BackColor = Color.White };
+            var links = new FlowLayoutPanel { AutoSize = true, Margin = new Padding(0, 2, 0, 0), BackColor = Color.White };
             links.Controls.Add(LinkBtn("", "วิธีใช้", (s, e) => ShowHelp()));
             links.Controls.Add(LinkBtn("", "เกี่ยวกับ", (s, e) => ShowAbout()));
             setFlow.Controls.Add(links);

@@ -67,6 +67,8 @@ function Acl-Text([string]$path) {
 }
 function Hashes([string]$drive, [string[]]$files) { return ($files | ForEach-Object { (Get-FileHash -LiteralPath "$drive\$_" -Algorithm SHA256).Hash }) -join "," }
 
+function Cmd-Wrote([string]$c) { $o = (cmd /c $c | Out-String).Trim(); if ($o) { Write-Host "        cmd: $o" }; return $o -match "WROTE" }
+
 function New-Fixture([string]$drive) {
     Set-Content "$drive\a.txt" "hello"
     New-Item -ItemType Directory "$drive\docs\sub" -Force | Out-Null
@@ -211,8 +213,8 @@ try {
         Check "lock สำเร็จ" ((Guard @("/lock", $d, "/allowfixed")).Code -eq 0)
         Check "ไฟล์อันตรายถูกกักก่อนล็อก" (-not (Test-Path "$d\photo.jpg.exe"))
         Test-Locked $d $files
-        Check "path ยาว: แก้ไฟล์เดิมไม่ได้" ((cmd /c "(echo x>> `"$long\l.txt`") 2>nul && echo WROTE") -notmatch "WROTE")
-        Check "path ยาว: เขียนไม่ได้" ((cmd /c "(echo x> `"$long\new.txt`") 2>nul && echo WROTE") -notmatch "WROTE")
+        Check "path ยาว: แก้ไฟล์เดิมไม่ได้" (-not (Cmd-Wrote "(echo x>> `"$long\l.txt`") 2>nul && echo WROTE"))
+        Check "path ยาว: เขียนไม่ได้" (-not (Cmd-Wrote "(echo x> `"$long\new.txt`") 2>nul && echo WROTE"))
         Check "ปลายทาง junction เขียนได้ปกติ" (Works { [IO.File]::AppendAllText("$outside\o.txt", "x") })
         Check "ปลายทาง junction สิทธิ์ไม่เปลี่ยน" (((Acl-Text $outside) + (Acl-Text "$outside\o.txt")) -eq $outsideAcl)
         Check "ล็อกซ้ำได้ ไม่พัง" ((Guard @("/lock", $d, "/allowfixed")).Code -eq 0)
@@ -226,7 +228,7 @@ try {
             if (-not $same) { Write-Host "        ก่อน: $($aclBefore[$f])`n        หลัง: $now" }
         }
         Check "เนื้อไฟล์เหมือนเดิม" ((Hashes $d $files) -eq $hashBefore)
-        Check "path ยาว: เขียนได้แล้ว" ((cmd /c "(echo x> `"$long\new.txt`") 2>nul && echo WROTE") -match "WROTE")
+        Check "path ยาว: เขียนได้แล้ว" ((Cmd-Wrote "(echo x> `"$long\new.txt`") 2>nul && echo WROTE"))
         Check "ไม่มีไฟล์ทดสอบของโปรแกรมค้าง (หลังปลด)" (-not (Get-ChildItem "$d\" -Force -Filter "~usbguard_test_*"))
         Test-Writable $d
         cmd /c "rmdir $d\jump"
