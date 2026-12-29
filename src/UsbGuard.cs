@@ -23,7 +23,7 @@ namespace UsbGuard
 {
     static class AppInfo
     {
-        public const string Version = "1.3.0";
+        public const string Version = "1.3.1";
         public const string Credit = "Win and the Gank";
         public static Icon GetIcon(int size)
         {
@@ -37,6 +37,7 @@ namespace UsbGuard
         [STAThread]
         static int Main(string[] args)
         {
+            DriveLock.EnableLongPaths();
             // ล็อก/ปลดล็อกจาก command line (ดู LockCli)
             if (args.Length >= 2 && (args[0].Equals("/lock", StringComparison.OrdinalIgnoreCase) || args[0].Equals("/unlock", StringComparison.OrdinalIgnoreCase) || args[0].Equals("/lockstatus", StringComparison.OrdinalIgnoreCase)))
                 return LockCli(args);

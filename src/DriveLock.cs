@@ -85,6 +85,24 @@ namespace UsbGuard
             catch { return false; }
         }
 
+        // เปิดให้ใช้ path ยาวเกิน 260 ตัวอักษร (.NET 4.6.2+) ต้องเรียกก่อนแตะไฟล์ใดๆ; ใช้ reflection เพราะ .NET 4.0 ไม่มี AppContext
+        public static void EnableLongPaths()
+        {
+            var ctx = typeof(object).Assembly.GetType("System.AppContext");
+            var set = ctx == null ? null : ctx.GetMethod("SetSwitch");
+            if (set == null) return;
+            set.Invoke(null, new object[] { "Switch.System.IO.UseLegacyPathHandling", false });
+            set.Invoke(null, new object[] { "Switch.System.IO.BlockLongPaths", false });
+        }
+
+        // "E:\" -> "\\?\E:\" ถ้าระบบรองรับ จะได้ล็อกโฟลเดอร์ลึกๆ ได้ครบ
+        static string LongRoot(string root)
+        {
+            try { Path.GetFullPath("\\\\?\\" + root); return "\\\\?\\" + root; }
+            catch (ArgumentException) { return root; }
+            catch (NotSupportedException) { return root; }
+        }
+
         // ---------- ล็อก / ปลดล็อก ----------
         public static void Lock(string drive, bool allowFixed, Action<string> step, Action<string> log)
         {
@@ -93,6 +111,7 @@ namespace UsbGuard
                 throw new LockException("ต้องเป็นไดรฟ์แบบ NTFS ถึงจะล็อกได้");
 
             step("กำลังล็อก...");
+            string shortRoot = root; root = LongRoot(root);
             try
             {
                 var skipped = new int[1];
@@ -113,7 +132,7 @@ namespace UsbGuard
             }
             catch (Exception ex)
             {
-                log("ล็อก " + root + " ไม่สำเร็จ: " + ex.Message);
+                log("ล็อก " + shortRoot + " ไม่สำเร็จ: " + ex.Message);
                 bool undone = true;
                 try { Remove(root, log); }
                 catch (Exception ex2) { undone = false; log("ย้อนการล็อกไม่สำเร็จ: " + ex2.Message); }
@@ -146,6 +165,7 @@ namespace UsbGuard
         // ถอดเฉพาะ deny ของเรา: ลูกก่อน แล้ว root ท้ายสุด ถ้าถูกขัดกลางทางไดรฟ์ยังขึ้นว่า "ล็อก" ให้กดปลดล็อกซ้ำได้
         static void Remove(string root, Action<string> log)
         {
+            if (!root.StartsWith("\\\\?\\")) root = LongRoot(root);
             var skipped = new int[1];
             Walk(root, true, skipped, (path, isDir) => Apply(path, isDir, sec => RemoveDeny(sec, isDir)));
             Apply(root, true, sec => RemoveDeny(sec, true));

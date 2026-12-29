@@ -6,22 +6,8 @@ on:
 permissions:
   contents: read
 jobs:
-  lock:
-    runs-on: windows-latest
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        part: [ntfs, fat32, edge, labels, busy, exfat]
-    steps:
-      - uses: actions/checkout@v4
-      - name: Lock test (disposable VHDs)
-        shell: powershell
-        run: |
-          [Console]::OutputEncoding = [Text.Encoding]::UTF8
-          powershell -ExecutionPolicy Bypass -File test\lock_test.ps1 -Part ${{ matrix.part }}
-          exit $LASTEXITCODE
-  ui:
+  # Release the exe from this job's artifact: it is the one the lock jobs test.
+  build:
     runs-on: windows-latest
     timeout-minutes: 10
     steps:
@@ -38,3 +24,23 @@ jobs:
         with:
           name: out
           path: out/
+  lock:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [ntfs, fat32, edge, labels, busy, exfat]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: out
+          path: out
+      - name: Lock test (disposable VHDs)
+        shell: powershell
+        run: |
+          [Console]::OutputEncoding = [Text.Encoding]::UTF8
+          powershell -ExecutionPolicy Bypass -File test\lock_test.ps1 -Part ${{ matrix.part }} -Exe "$PWD\out\UsbGuard.exe"
+          exit $LASTEXITCODE

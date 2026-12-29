@@ -57,7 +57,12 @@ function Status([string]$drive) { return (Guard @("/lockstatus", $drive, "/allow
 # สิทธิ์ของรายการ ในรูปแบบที่เทียบกันได้
 function Acl-Text([string]$path) {
     $acl = Get-Acl -LiteralPath $path
-    $rules = $acl.Access | ForEach-Object { "$($_.IdentityReference)|$($_.FileSystemRights)|$($_.AccessControlType)|$($_.InheritanceFlags)|$($_.PropagationFlags)|$($_.IsInherited)" } | Sort-Object
+    # Windows อาจแยก ACE เดียวเป็น "ตัวเอง" + "ลูก" โดยผลเหมือนเดิม จึงแยกให้เหมือนกันก่อนเทียบ
+    $rules = $acl.Access | ForEach-Object {
+        $k = "$($_.IdentityReference)|$([int]$_.FileSystemRights)|$($_.AccessControlType)|$($_.IsInherited)"
+        if (-not ($_.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly)) { "self|$k" }
+        if ($_.InheritanceFlags -ne "None") { "child|$k|$($_.InheritanceFlags)|$($_.PropagationFlags -band [Security.AccessControl.PropagationFlags]::NoPropagateInherit)" }
+    } | Sort-Object -Unique
     return "protected=$($acl.AreAccessRulesProtected);" + ($rules -join ";")
 }
 function Hashes([string]$drive, [string[]]$files) { return ($files | ForEach-Object { (Get-FileHash -LiteralPath "$drive\$_" -Algorithm SHA256).Hash }) -join "," }
@@ -206,6 +211,7 @@ try {
         Check "lock สำเร็จ" ((Guard @("/lock", $d, "/allowfixed")).Code -eq 0)
         Check "ไฟล์อันตรายถูกกักก่อนล็อก" (-not (Test-Path "$d\photo.jpg.exe"))
         Test-Locked $d $files
+        Check "path ยาว: แก้ไฟล์เดิมไม่ได้" ((cmd /c "(echo x>> `"$long\l.txt`") 2>nul && echo WROTE") -notmatch "WROTE")
         Check "path ยาว: เขียนไม่ได้" ((cmd /c "(echo x> `"$long\new.txt`") 2>nul && echo WROTE") -notmatch "WROTE")
         Check "ปลายทาง junction เขียนได้ปกติ" (Works { [IO.File]::AppendAllText("$outside\o.txt", "x") })
         Check "ปลายทาง junction สิทธิ์ไม่เปลี่ยน" (((Acl-Text $outside) + (Acl-Text "$outside\o.txt")) -eq $outsideAcl)
@@ -231,7 +237,8 @@ try {
         Write-Host "`n== FAT32: ชื่อไดรฟ์แบบต่างๆ =="
         foreach ($label in @("", "งานลูกค้า", "MY USB")) {
             $v = New-Vhd ("label" + [Guid]::NewGuid().ToString("N").Substring(0, 6)) "fat32"; $d = $v.Drive
-            Set-Volume -DriveLetter $d[0] -NewFileSystemLabel $label
+            try { Set-Volume -DriveLetter $d[0] -NewFileSystemLabel $label -ErrorAction Stop }
+            catch { Write-Host "  SKIP  Windows ภาษานี้ตั้งชื่อ '$label' บน FAT32 ไม่ได้"; Dismount $v.Path; continue }
             New-Fixture $d
             $files = @("a.txt", "docs\b.txt", "docs\sub\c.bin"); $hashBefore = Hashes $d $files
             $r = Guard @("/lock", $d, "/allowfixed", "/convert")
