@@ -435,13 +435,13 @@ namespace UsbGuard
             if (stopped > 0) Lines.Add("  • หยุด/กักไวรัสสคริปต์และรายการเปิดอัตโนมัติ " + stopped + " รายการ");
             Lines.AddRange(fixedItems.Select(x => "  • " + x));
 
-            if (defender.Problem != null) Lines.Add("⚠ " + defender.Problem);
+            if (defender.Problem != null) Lines.Add("! " + defender.Problem);
             if (defender.Available && !Cancelled)
             {
-                if (!updated) Lines.Add("⚠ อัปเดตฐานข้อมูลไวรัสไม่ได้ (ไม่มีเน็ต?) ใช้ฐานข้อมูลเดิม " + defender.SignatureDate);
-                Lines.Add(!scanned ? "⚠ Defender สแกนไม่สำเร็จ" : found.Count == 0 && active.Count == 0 ? "Defender สแกนแบบเร็วจบแล้ว ไม่พบภัย" : "Defender พบภัย:");
+                if (!updated) Lines.Add("! อัปเดตฐานข้อมูลไวรัสไม่ได้ (ไม่มีเน็ต?) ใช้ฐานข้อมูลเดิม " + defender.SignatureDate);
+                Lines.Add(!scanned ? "! Defender สแกนไม่สำเร็จ" : found.Count == 0 && active.Count == 0 ? "Defender สแกนแบบเร็วจบแล้ว ไม่พบภัย" : "Defender พบภัย:");
                 Lines.AddRange(found.Select(x => "  • " + x));
-                if (active.Count > 0) { Lines.Add("⚠ ภัยที่ยังจัดการไม่ได้:"); Lines.AddRange(active.Select(x => "  • " + x)); }
+                if (active.Count > 0) { Lines.Add("! ภัยที่ยังจัดการไม่ได้:"); Lines.AddRange(active.Select(x => "  • " + x)); }
             }
 
             var todo = new List<string>();
@@ -471,8 +471,8 @@ namespace UsbGuard
         void BuildPortable()
         {
             Text = "USB Guard (พกพา)";
-            ClientSize = new Size(640, 700);
-            MinimumSize = new Size(620, 660);
+            ClientSize = new Size(640, 660);   // ต้องพอดีจอสูง 768
+            MinimumSize = new Size(620, 640);
             chkDefender.Checked = true;
 
             lblStatus.Font = new Font(uiFont, 16f, FontStyle.Bold);
@@ -515,15 +515,16 @@ namespace UsbGuard
 
             body.Controls.Add(card); body.Controls.Add(gap); body.Controls.Add(pair); body.Controls.Add(main);
 
-            var footer = new Panel { Dock = DockStyle.Bottom, Height = 82, BackColor = Theme.Bg };
+            var footer = new Panel { Dock = DockStyle.Bottom, Height = 60, BackColor = Theme.Bg };
             var where = new Label { Text = "ไฟล์กักกันและบันทึกอยู่ในเครื่องนี้ที่ " + Scanner.DataDir, AutoSize = false, AutoEllipsis = true, ForeColor = Theme.Muted, Font = new Font(uiFont, 8.75f),
                 TextAlign = ContentAlignment.MiddleCenter, Dock = DockStyle.Top, Height = 22 };
             var links = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 34, BackColor = Theme.Bg, Padding = new Padding(20, 0, 0, 0) };
             links.Controls.Add(LinkBtn("", "เปิดโฟลเดอร์กักกัน", (s, e) => { Directory.CreateDirectory(Scanner.QuarantineDir); Process.Start("explorer.exe", Scanner.QuarantineDir); }));
             links.Controls.Add(LinkBtn("", "ข้อจำกัด", (s, e) => MessageBox.Show(this, Limits, "ข้อจำกัด", MessageBoxButtons.OK, MessageBoxIcon.Information)));
-            var credit = new Label { Dock = DockStyle.Bottom, Height = 24, TextAlign = ContentAlignment.MiddleCenter, ForeColor = Theme.Muted, Font = new Font(uiFont, 8.5f),
+            var credit = new Label { AutoSize = true, Margin = new Padding(8, 9, 0, 0), ForeColor = Theme.Muted, Font = new Font(uiFont, 8.5f),
                 Text = "USB Guard v" + AppInfo.Version + " พกพา  ·  Credit by " + AppInfo.Credit };
-            footer.Controls.Add(links); footer.Controls.Add(where); footer.Controls.Add(credit);
+            links.Controls.Add(credit);
+            footer.Controls.Add(links); footer.Controls.Add(where);
             Controls.Add(body); Controls.Add(footer); Controls.Add(header);
 
             DriveBusy.Changed = RefreshLockWindow;
@@ -642,7 +643,7 @@ namespace UsbGuard
         {
             MarkStep(0, CleanRun.State.Done); MarkStep(1, CleanRun.State.Done); MarkStep(2, CleanRun.State.Failed); MarkStep(3, CleanRun.State.Done);
             SetStatus(Status.Warn, "ยังมีไวรัสที่จัดการไม่ได้", "แนะนำให้สแกนแบบออฟไลน์");
-            result.Text = "แก้ให้แล้ว 3 รายการ\n  • ปิดงานตั้งเวลาที่น่าสงสัย: Updater\n⚠ อัปเดตฐานข้อมูลไวรัสไม่ได้ (ไม่มีเน็ต?) ใช้ฐานข้อมูลเดิม 2026-01-01\n⚠ ภัยที่ยังจัดการไม่ได้:\n  • ตัวอย่างภัยคุกคาม\nต้องทำเอง:\n  • กด \"สแกนแบบออฟไลน์\" (เครื่องจะรีบูต)";
+            result.Text = "แก้ให้แล้ว 3 รายการ\n  • ปิดงานตั้งเวลาที่น่าสงสัย: Updater\n! อัปเดตฐานข้อมูลไวรัสไม่ได้ (ไม่มีเน็ต?) ใช้ฐานข้อมูลเดิม 2026-01-01\n! ภัยที่ยังจัดการไม่ได้:\n  • ตัวอย่างภัยคุกคาม\nต้องทำเอง:\n  • กด \"สแกนแบบออฟไลน์\" (เครื่องจะรีบูต)";
             offline.Visible = true;
         }
     }
