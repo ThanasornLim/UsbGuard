@@ -41,6 +41,8 @@ namespace UsbGuard
             // ล็อก/ปลดล็อกจาก command line (ดู LockCli)
             if (args.Length >= 2 && (args[0].Equals("/lock", StringComparison.OrdinalIgnoreCase) || args[0].Equals("/unlock", StringComparison.OrdinalIgnoreCase) || args[0].Equals("/lockstatus", StringComparison.OrdinalIgnoreCase)))
                 return LockCli(args);
+            if (args.Length >= 3 && args[0].Equals("/restore", StringComparison.OrdinalIgnoreCase))
+                return RestoreCli(args);
 
             // โหมดบรรทัดคำสั่ง: UsbGuard.exe /scan <path>  (ใช้ทดสอบ/สแกนโฟลเดอร์ใดก็ได้)
             if (args.Length >= 2 && args[0].Equals("/scan", StringComparison.OrdinalIgnoreCase))
@@ -78,6 +80,7 @@ namespace UsbGuard
                 var lf = f.ShowLockWindow(); lf.Activate(); Application.DoEvents(); Thread.Sleep(600); Application.DoEvents();
                 using (var lb = new Bitmap(lf.Width, lf.Height)) { using (var g = Graphics.FromImage(lb)) g.CopyFromScreen(lf.Location, Point.Empty, lf.Size); lb.Save(Path.ChangeExtension(args[1], ".lock.png")); }
                 lf.Close();
+                f.PreviewReformat(args[1]);
                 f.ShowUpdate(new UpdateInfo { Version = new Version(1, 2, 0), Tag = "v1.2.0", Notes = "- เพิ่มระบบอัปเดตอัตโนมัติ\n- แก้ Defender แจ้งไวรัสผิด\n- ไม่จับโปรแกรมที่มีลายเซ็นดิจิทัลถูกต้อง", ExeUrl = "x", Sha256 = "x", PageUrl = "x" });
                 Application.DoEvents(); Thread.Sleep(600); Application.DoEvents();
                 var uf = Application.OpenForms.Cast<Form>().Last();
@@ -113,7 +116,8 @@ namespace UsbGuard
             return 0;
         }
 
-        // /lock X: [/convert]   /unlock X:   /lockstatus X:     (exit 0 = สำเร็จ)
+        // /lock X: [/convert] [/reformat]   /unlock X:   /lockstatus X:   /restore X: <โฟลเดอร์ชุดสำรอง>   (exit 0 = สำเร็จ)
+        // /reformat = ยอมให้สำรอง แล้ว format ไดรฟ์ exFAT เป็น NTFS; /backup <โฟลเดอร์> และ /hold <โฟลเดอร์> ใช้ทดสอบ (ต้องมี /allowfixed)
         // /allowfixed ใช้ทดสอบกับ VHD เท่านั้น (ยังไม่ยอมแตะไดรฟ์ Windows)
         static int LockCli(string[] args)
         {
@@ -137,9 +141,76 @@ namespace UsbGuard
                 if (DriveLock.IsLocked(root)) { say("locked"); return 0; }
                 var fs = DriveLock.Decide(new DriveInfo(root).DriveFormat);
                 if (fs == FsAction.Convert && !has("/convert")) { say("ไดรฟ์เป็น FAT/FAT32 ต้องแปลงเป็น NTFS ก่อน: ใส่ /convert ถ้ายอมให้แปลง (FAT32, use /convert)"); return 1; }
-                if (fs == FsAction.ExFat || fs == FsAction.Unsupported) { say("ล็อกไดรฟ์ชนิดนี้ไม่ได้ ต้อง format เป็น NTFS เอง (unsupported file system)"); return 1; }
+                if (fs == FsAction.Unsupported) { say("ล็อกไดรฟ์ชนิดนี้ไม่ได้ ต้อง format เป็น NTFS เอง (unsupported file system)"); return 1; }
+                if (fs == FsAction.ExFat)
+                {
+                    if (!has("/reformat")) { say("ไดรฟ์เป็น exFAT ต้องสำรองไฟล์แล้ว format เป็น NTFS: ใส่ /reformat ถ้ายอม (exFAT, use /reformat)"); return 1; }
+                    if (Portable.Wanted(args)) { say("แบบพกพา format ไม่ได้ ใช้โปรแกรมที่ติดตั้งในเครื่องของคุณ (not available in portable mode)"); return 1; }
+                    say = Utf8Out();
+                    var cancel = new CancelFlag();
+                    Hold(args, allowFixed, cancel);
+                    var id = DriveReformat.Identify(root, allowFixed);
+                    new Scanner(say).ScanDrive(root, false);
+                    string store = allowFixed ? Option(args, "/backup") : null;
+                    var b = DriveReformat.Prepare(id, store ?? DriveReformat.DefaultBackupRoot, say, say, cancel);
+                    say("backup: " + b.Folder);
+                    DriveReformat.EraseAndRestore(id, b, allowFixed, cancel, () => { }, say, say);
+                    DriveLock.Lock(root, allowFixed, say, say);
+                    say("locked");
+                    return 0;
+                }
                 new Scanner(say).ScanDrive(root, false);
                 if (fs == FsAction.Convert) DriveLock.Convert(root, allowFixed, say, say);
+                DriveLock.Lock(root, allowFixed, say, say);
+                say("locked");
+                return 0;
+            }
+            catch (Exception ex) { say("error: " + ex.Message); return 1; }
+        }
+
+        // ข้อความภาษาไทยที่ดักด้วยสคริปต์ต้องไม่เพี้ยน
+        static Action<string> Utf8Out()
+        {
+            var o = new StreamWriter(Console.OpenStandardOutput(), new System.Text.UTF8Encoding(false)) { AutoFlush = true };
+            Console.SetOut(o);
+            return o.WriteLine;
+        }
+
+        static string Option(string[] args, string name)
+        {
+            int i = Array.FindIndex(args, a => a.Equals(name, StringComparison.OrdinalIgnoreCase));
+            return i >= 0 && i + 1 < args.Length ? args[i + 1] : null;
+        }
+
+        // ให้สคริปต์ทดสอบหยุดโปรแกรมระหว่างขั้นตอนได้: <dir>\<ขั้น>.hold = รอ, <dir>\cancel = กดยกเลิก
+        static void Hold(string[] args, bool allowFixed, CancelFlag cancel)
+        {
+            string dir = allowFixed ? Option(args, "/hold") : null;
+            if (dir == null) return;
+            DriveReformat.Stage = stage =>
+            {
+                string hold = Path.Combine(dir, stage + ".hold");
+                if (File.Exists(hold))
+                {
+                    File.WriteAllText(Path.Combine(dir, stage + ".at"), "");
+                    while (File.Exists(hold)) Thread.Sleep(200);
+                }
+                if (File.Exists(Path.Combine(dir, "cancel"))) cancel.Requested = true;
+            };
+        }
+
+        static int RestoreCli(string[] args)
+        {
+            bool allowFixed = args.Any(a => a.Equals("/allowfixed", StringComparison.OrdinalIgnoreCase));
+            Action<string> say = Utf8Out();
+            try
+            {
+                if (Portable.Wanted(args)) { say("แบบพกพาคืนไฟล์ไม่ได้ (not available in portable mode)"); return 1; }
+                var b = Backup.Load(Path.GetFullPath(args[2]));
+                if (b == null) { say("error: ไม่พบชุดสำรอง"); return 1; }
+                Hold(args, allowFixed, new CancelFlag());
+                string root = DriveLock.RequireUsable(args[1], allowFixed);
+                DriveReformat.Resume(b, root, allowFixed, say, say);
                 DriveLock.Lock(root, allowFixed, say, say);
                 say("locked");
                 return 0;
@@ -850,6 +921,7 @@ namespace UsbGuard
                     int today = (int)(DateTime.UtcNow - new DateTime(2020, 1, 1)).TotalDays;
                     if (GetSetting("AutoUpdate", 1) == 1 && GetSetting("LastUpdateCheck", 0) != today) { SaveSetting("LastUpdateCheck", today); CheckUpdateAsync(false, null); } };
                 upTimer.Start();
+                WarnUnfinishedBackup();
                 pc.Harden(chkWsh.Checked);
                 if (HasOldRunKey() || IsStartup()) { SetStartup(true); chkStartup.Checked = IsStartup(); }  // ย้ายจากเวอร์ชันเก่า + อัปเดต path ถ้าย้าย/เปลี่ยนชื่อไฟล์
                 if (!IsStartup() && GetSetting("FirstRun", 1) == 1) { SetStartup(true); chkStartup.Checked = true; SaveSetting("FirstRun", 0); }
@@ -1437,14 +1509,17 @@ namespace UsbGuard
             }
             int seq = ++lockSeq;
             var cached = lockRows.ToList();
+            var busyRoots = ReformatRoots();
             Async(() =>
             {
-                var rows = ReadDriveRows(cached);
+                var rows = ReadDriveRows(cached, busyRoots);
+                var backups = portable ? new List<Backup>() : DriveReformat.List(DriveReformat.DefaultBackupRoot);
                 if (portable) rows = rows.Where(r => r.Root.Equals(Portable.Root, StringComparison.OrdinalIgnoreCase)).ToList();
                 BeginInvoke(new Action(() =>
                 {
                     if (seq != lockSeq) return;
                     lockRows = rows;
+                    lockBackups = backups;
                     foreach (var k in lockNotes.Keys.ToList())
                         if (!rows.Any(r => r.Root.Equals(k, StringComparison.OrdinalIgnoreCase))) lockNotes.Remove(k);
                     RenderLockRows();
@@ -1452,13 +1527,15 @@ namespace UsbGuard
             });
         }
 
-        static List<DriveRow> ReadDriveRows(List<DriveRow> cached)
+        static List<DriveRow> ReadDriveRows(List<DriveRow> cached, List<string> untouchable)
         {
             var rows = new List<DriveRow>();
             foreach (var d in DriveInfo.GetDrives())
             {
                 var job = DriveBusy.Get(d.Name);
                 var old = cached.FirstOrDefault(r => r.Root == d.Name);
+                // ระหว่างสำรอง/format ห้ามแตะไดรฟ์จากหน้าต่าง (จะทำให้ format ไม่ได้)
+                if (old != null && untouchable.Contains(d.Name, StringComparer.OrdinalIgnoreCase)) { rows.Add(old); continue; }
                 try
                 {
                     if (d.DriveType != DriveType.Removable) continue;
@@ -1483,9 +1560,11 @@ namespace UsbGuard
             lockList.SuspendLayout();
             foreach (Control c in lockList.Controls.Cast<Control>().ToList()) { lockList.Controls.Remove(c); c.Dispose(); }
             int w = lockList.ClientSize.Width - lockList.Padding.Horizontal - 4;
-            if (lockRows.Count == 0)
+            var backups = lockBackups.Where(b => (b.Unfinished || b.Phase == Backup.Restored) && !DriveReformat.IsActive(b.Folder)).ToList();
+            if (lockRows.Count == 0 && backups.Count == 0)
                 lockList.Controls.Add(new Label { Text = "เสียบแฟลชไดรฟ์ก่อน", Font = new Font(uiFont, 14f, FontStyle.Bold), ForeColor = Theme.Muted, TextAlign = ContentAlignment.MiddleCenter, Size = new Size(w, 160) });
             foreach (var row in lockRows) lockList.Controls.Add(LockRow(row, w));
+            foreach (var b in backups.OrderByDescending(x => x.Unfinished)) lockList.Controls.Add(BackupRow(b, w));
             lockList.ResumeLayout();
         }
 
@@ -1521,6 +1600,13 @@ namespace UsbGuard
                 var cancel = new LinkLabel { Text = "ยกเลิกการสแกน", AutoSize = true, Location = new Point(width - 140, 86), LinkColor = Theme.Muted, BackColor = Color.White, Font = new Font(uiFont, 8.75f) };
                 cancel.Click += (s, e) => { Cancel.Requested = true; cancel.Enabled = false; };
                 p.Controls.Add(cancel);
+            }
+            CancelFlag flag = job != null ? ReformatCancel(root) : null;
+            if (flag != null && job.Detail != PreLockScan)
+            {
+                var stop = new LinkLabel { Text = flag.Requested ? "กำลังยกเลิก..." : "ยกเลิก", Enabled = !flag.Requested, AutoSize = true, Location = new Point(width - 116, 86), LinkColor = Theme.Muted, BackColor = Color.White, Font = new Font(uiFont, 8.75f) };
+                stop.Click += (s, e) => { flag.Requested = true; stop.Enabled = false; stop.Text = "กำลังยกเลิก..."; };
+                p.Controls.Add(stop);
             }
             return p;
         }
@@ -1571,6 +1657,222 @@ namespace UsbGuard
             });
         }
 
+        // ---------- exFAT: สำรอง > format NTFS > คืนไฟล์ > ล็อก ----------
+        List<Backup> lockBackups = new List<Backup>();                   // ใช้บน UI thread เท่านั้น
+        readonly Dictionary<string, CancelFlag> reformats = new Dictionary<string, CancelFlag>(StringComparer.OrdinalIgnoreCase);
+
+        CancelFlag ReformatCancel(string root) { lock (reformats) { CancelFlag f; return reformats.TryGetValue(root, out f) ? f : null; } }
+        List<string> ReformatRoots() { lock (reformats) return reformats.Keys.ToList(); }
+
+        [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+        static extern uint SetThreadExecutionState(uint flags);
+
+        static string IntroText(string dn, long used)
+        {
+            return "แฟลชไดรฟ์ " + dn + " เป็นแบบ exFAT ต้อง format เป็น NTFS ก่อนถึงจะล็อกได้\n\n" +
+                "โปรแกรมจะ: สแกน > สำรองไฟล์ลงเครื่องนี้ > ตรวจสอบ > format > คืนไฟล์ > ล็อก\n\n" +
+                "• ใช้เวลานาน ต้องมีพื้นที่ว่างในเครื่องประมาณ " + DriveReformat.Gb(used + Math.Max(200L * 1048576, used / 20)) + "\n" +
+                "• ทุกอย่างในไดรฟ์จะถูกลบแล้วใส่กลับ (ไม่รวมถังขยะของไดรฟ์)\n" +
+                "• หลังจากนั้น Mac อ่านได้แต่เขียนไม่ได้ ทีวีหรือเครื่องเสียงรถบางรุ่นอ่าน NTFS ไม่ได้\n" +
+                "• ห้ามถอดแฟลชไดรฟ์จนกว่าจะเสร็จ\n\nเริ่มเลยไหม?";
+        }
+
+        static string EraseText(string dn, string label, string size, int files, string folder)
+        {
+            return "สำรองไฟล์และตรวจแล้ว ขั้นต่อไปจะลบทุกอย่างในไดรฟ์นี้ (format)\n\n" +
+                "ไดรฟ์: " + dn + "  " + (label.Length == 0 ? "(ไม่มีชื่อ)" : label) + "  ·  " + size + "\n" +
+                "ไฟล์: " + files.ToString("N0") + " ไฟล์\n" +
+                "ชุดสำรอง: " + folder + "\n\nformat แล้วคืนไฟล์เลยไหม? เริ่มแล้วยกเลิกไม่ได้";
+        }
+
+        // หน้าต่างถาม ปุ่มเริ่มต้นคือ "ไม่"
+        Form AskForm(string title, string text, string yesText)
+        {
+            var f = new Form { Text = title, ClientSize = new Size(540, 330), FormBorderStyle = FormBorderStyle.FixedDialog, MaximizeBox = false, MinimizeBox = false,
+                StartPosition = FormStartPosition.CenterScreen, BackColor = Color.White, Font = Font, Icon = Icon };
+            var body = new Label { Text = text, Bounds = new Rectangle(22, 18, 496, 240), ForeColor = Theme.Text, Font = new Font(uiFont, 10.5f) };
+            var yes = PrimaryButton(yesText); yes.Bounds = new Rectangle(228, 272, 170, 40); yes.DialogResult = DialogResult.Yes;
+            var no = new Button { Text = "ไม่", Bounds = new Rectangle(410, 272, 108, 40), DialogResult = DialogResult.No, FlatStyle = FlatStyle.Flat, ForeColor = Theme.Text, TabIndex = 0 };
+            yes.TabIndex = 1;
+            f.Controls.AddRange(new Control[] { body, yes, no });
+            f.AcceptButton = no; f.CancelButton = no; f.ActiveControl = no;
+            return f;
+        }
+
+        bool Ask(string title, string text, string yesText)
+        {
+            return (bool)Invoke(new Func<bool>(() => { using (var f = AskForm(title, text, yesText)) return f.ShowDialog(Owner4Dialog()) == DialogResult.Yes; }));
+        }
+
+        string DoReformat(string root)
+        {
+            string dn = root.TrimEnd('\\'), title = "ล็อกแฟลชไดรฟ์ " + root.TrimEnd('\\');
+            var id = DriveReformat.Identify(root, false);
+            var info = new DriveInfo(root);
+            if (!Ask(title, IntroText(dn, info.TotalSize - info.TotalFreeSpace), "เริ่ม")) return "ยังไม่ได้ล็อก";
+
+            var cancel = new CancelFlag();
+            lock (reformats) reformats[root] = cancel;
+            SetThreadExecutionState(0x80000001);   // ไม่ให้เครื่อง sleep ระหว่างทำงาน
+            try
+            {
+                DriveBusy.Update(root, DriveBusy.Locking, PreLockScan);
+                var scan = ScanCore(root, true);
+                if (scan.Cancelled) return "ยกเลิกการสแกนแล้ว ยังไม่ได้ล็อก";
+
+                SetStatus(Status.Busy, "กำลังล็อก " + dn + " ...", "อย่าถอดแฟลชไดรฟ์จนกว่าจะเสร็จ");
+                Action<string> step = text => Step(root, DriveBusy.Locking, text);
+                var b = DriveReformat.Prepare(id, DriveReformat.DefaultBackupRoot, step, Log, cancel);
+                step("รอยืนยันก่อน format...");
+                if (!Ask(title, EraseText(dn, id.Label, DriveReformat.Gb(id.Size), b.Files, b.Folder), "ลบและคืนไฟล์"))
+                {
+                    SetStatus(Status.Safe, null, null);
+                    Say("ยังไม่ได้ format ไฟล์ในไดรฟ์อยู่เหมือนเดิม\n\nชุดสำรองยังอยู่ที่ (ลบเองได้ถ้าไม่ต้องการ)\n" + b.Folder);
+                    return "ยังไม่ได้ล็อก";
+                }
+                DriveReformat.EraseAndRestore(id, b, false, cancel, () => { lock (reformats) reformats[root] = null; }, step, Log);
+                DriveLock.Lock(root, false, step, Log);
+
+                Log(dn + " ล็อกแล้ว (ชุดสำรองอยู่ที่ " + b.Folder + ")");
+                SetStatus(Status.Safe, dn + " ล็อกแล้ว", "ไฟล์กลับครบแล้ว ชุดสำรองยังอยู่ในเครื่อง ลบได้ในหน้าต่างล็อก");
+                return "ล็อกแล้ว ถอดไปใช้ข้างนอกได้เลย";
+            }
+            catch (OperationCanceledException)
+            {
+                SetStatus(Status.Safe, null, null);
+                Say("ยกเลิกแล้ว ยังไม่ได้ format ไฟล์ในไดรฟ์อยู่เหมือนเดิม");
+                return "ยกเลิกแล้ว ยังไม่ได้ล็อก";
+            }
+            finally
+            {
+                lock (reformats) reformats.Remove(root);
+                SetThreadExecutionState(0x80000000);
+            }
+        }
+
+        Control BackupRow(Backup b, int width)
+        {
+            var p = new RoundPanel { Width = width, Height = 112, Margin = new Padding(0, 0, 0, 10) };
+            int tw = width - 196;
+            var title = new Label { Text = "ชุดสำรอง " + (b.Label.Length == 0 ? "แฟลชไดรฟ์" : b.Label) + "  ·  " + DriveReformat.Gb(b.Bytes), Font = new Font(uiFont, 12f, FontStyle.Bold), ForeColor = Theme.Text,
+                Bounds = new Rectangle(16, 10, tw, 28), AutoEllipsis = true, BackColor = Color.White };
+            var state = new Label { Text = b.Unfinished ? "คืนไฟล์ยังไม่ครบ อย่าลบชุดนี้" : "คืนไฟล์ครบและตรวจแล้ว", ForeColor = b.Unfinished ? Theme.Warn : Theme.Safe,
+                Font = new Font(uiFont, 9.5f, FontStyle.Bold), Bounds = new Rectangle(17, 40, tw, 22), BackColor = Color.White };
+            var path = new Label { Text = b.Folder, Font = new Font(uiFont, 8.5f), ForeColor = Theme.Muted, Bounds = new Rectangle(17, 64, tw, 40), BackColor = Color.White };
+            var go = PrimaryButton(b.Unfinished ? "คืนไฟล์อีกครั้ง" : "ลบชุดสำรอง");
+            go.Bounds = new Rectangle(width - 166, 24, 150, 56);
+            go.Click += (s, e) => { if (b.Unfinished) ResumeRestore(b); else DeleteBackup(b); };
+            var open = new LinkLabel { Text = "เปิดโฟลเดอร์", AutoSize = true, Location = new Point(width - 130, 86), LinkColor = Theme.Primary, BackColor = Color.White, Font = new Font(uiFont, 8.75f) };
+            open.Click += (s, e) => Process.Start("explorer.exe", "\"" + b.Folder + "\"");
+            p.Controls.AddRange(new Control[] { title, state, path, go, open });
+            return p;
+        }
+
+        void DeleteBackup(Backup b)
+        {
+            using (var f = AskForm("ลบชุดสำรอง", "ลบชุดสำรองนี้ถาวรไหม? กู้คืนไม่ได้\nเปิดดูไฟล์ในแฟลชไดรฟ์ให้แน่ใจก่อน\n\n" + b.Folder + "\n" + b.Files.ToString("N0") + " ไฟล์  ·  " + DriveReformat.Gb(b.Bytes), "ลบชุดสำรอง"))
+                if (f.ShowDialog(Owner4Dialog()) != DialogResult.Yes) return;
+            Async(() =>
+            {
+                try { DriveReformat.Delete(b, DriveReformat.DefaultBackupRoot); Log("ลบชุดสำรอง " + b.Folder); }
+                catch (Exception ex) { Log("ผิดพลาด: ลบชุดสำรองไม่สำเร็จ: " + ex.Message); Say("ลบชุดสำรองไม่สำเร็จ\n\n" + ex.Message); }
+                RefreshLockWindow();
+            });
+        }
+
+        // ไดรฟ์ตัวเดิม (serial หลัง format) เลือกให้เลย ถ้าพิสูจน์ไม่ได้ให้ผู้ใช้เลือกเอง
+        void ResumeRestore(Backup b)
+        {
+            var drives = DriveInfo.GetDrives().Where(d => { try { return d.DriveType == DriveType.Removable && d.IsReady; } catch (IOException) { return false; } }).ToList();
+            if (drives.Count == 0) { Say("เสียบแฟลชไดรฟ์ที่จะคืนไฟล์ก่อน"); return; }
+            string root = null;
+            foreach (var d in drives)
+            {
+                try { var id = DriveReformat.Identify(d.Name, false, true); if (id.Serial == b.NewSerial && id.DiskId == b.DiskId) root = d.Name; }
+                catch (LockException) { }
+            }
+            var f = AskForm("คืนไฟล์", "", "คืนไฟล์");
+            var body = f.Controls.OfType<Label>().First();
+            var pick = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Bounds = new Rectangle(22, 190, 496, 28) };
+            foreach (var d in drives)
+                pick.Items.Add(d.Name.TrimEnd('\\') + "  " + d.VolumeLabel + "  ·  " + DriveReformat.Gb(d.TotalSize) + "  ·  " + d.DriveFormat);
+            pick.SelectedIndex = root == null ? -1 : drives.FindIndex(d => d.Name == root);
+            body.Height = 160;
+            body.Text = "คืนไฟล์ " + b.Files.ToString("N0") + " ไฟล์ จากชุดสำรอง " + b.Label + " ลงแฟลชไดรฟ์ แล้วล็อก\nไม่ format และไม่เขียนทับไฟล์ที่ต่างกัน\n\n"
+                + (root == null ? "ยืนยันไม่ได้ว่าเป็นตัวเดิม เลือกไดรฟ์ปลายทางเอง:" : "พบไดรฟ์ตัวเดิม ตรวจอีกครั้งว่าถูกต้อง:");
+            f.Controls.Add(pick);
+            using (f)
+                if (f.ShowDialog(Owner4Dialog()) != DialogResult.Yes || pick.SelectedIndex < 0) return;
+            StartResume(b, drives[pick.SelectedIndex].Name);
+        }
+
+        void StartResume(Backup b, string root)
+        {
+            if (!DriveBusy.TryEnter(root, DriveBusy.Locking)) return;
+            lockNotes.Remove(root);
+            Async(() =>
+            {
+                string note = "คืนไฟล์ไม่สำเร็จ";
+                SetThreadExecutionState(0x80000001);
+                try
+                {
+                    Action<string> step = text => Step(root, DriveBusy.Locking, text);
+                    DriveReformat.Resume(b, root, false, step, Log);
+                    DriveLock.Lock(root, false, step, Log);
+                    note = "คืนไฟล์ครบและล็อกแล้ว";
+                    Log(root.TrimEnd('\\') + " " + note);
+                }
+                catch (Exception ex) { Log("ผิดพลาด: คืนไฟล์ไม่สำเร็จ: " + ex.Message); Say(ex.Message); }
+                finally
+                {
+                    SetThreadExecutionState(0x80000000);
+                    BeginInvoke(new Action(() => { lockNotes[root] = note; DriveBusy.Leave(root); }));
+                }
+            });
+        }
+
+        void WarnUnfinishedBackup()
+        {
+            if (!DriveReformat.List(DriveReformat.DefaultBackupRoot).Any(b => b.Unfinished)) return;
+            Notify("มีไฟล์ที่ยังคืนลงแฟลชไดรฟ์ไม่ครบ", "เปิดหน้าต่างล็อกแฟลชไดรฟ์ แล้วกด \"คืนไฟล์อีกครั้ง\"", true);
+            ShowLockWindow();
+        }
+
+        // ภาพหน้าจอของขั้นตอน exFAT สำหรับ /uipreview (ข้อมูลตัวอย่าง)
+        public void PreviewReformat(string path)
+        {
+            Action<Form, string> shot = (form, suffix) =>
+            {
+                form.Show(); form.Activate(); Application.DoEvents(); Thread.Sleep(600); Application.DoEvents();
+                using (var bmp = new Bitmap(form.Width, form.Height))
+                {
+                    using (var g = Graphics.FromImage(bmp)) g.CopyFromScreen(form.Location, Point.Empty, form.Size);
+                    bmp.Save(Path.ChangeExtension(path, suffix));
+                }
+            };
+            using (var f = AskForm("ล็อกแฟลชไดรฟ์ E:", IntroText("E:", 3L << 30), "เริ่ม")) shot(f, ".exfat-intro.png");
+            string folder = Path.Combine(DriveReformat.DefaultBackupRoot, "WORK-1A2B3C4D-20261229_101500");
+            using (var f = AskForm("ล็อกแฟลชไดรฟ์ E:", EraseText("E:", "WORK", "14.9 GB", 1234, folder), "ลบและคืนไฟล์")) shot(f, ".exfat-erase.png");
+
+            var lf = ShowLockWindow();
+            var sample = new List<DriveRow> { new DriveRow { Root = "E:\\", Name = "WORK", Size = "14.9 GB", Fs = "exFAT" } };
+            lockRows = sample;
+            lockBackups = new List<Backup>(); RenderLockRows();
+            shot(lf, ".exfat-row.png");
+            lock (reformats) reformats["E:\\"] = new CancelFlag();
+            DriveBusy.TryEnter("E:\\", DriveBusy.Locking);
+            DriveBusy.Update("E:\\", DriveBusy.Locking, "ขั้น 2/4 สำรองไฟล์ 412/1,234 ไฟล์ · 1.1 GB / 3.0 GB");
+            lockRows = sample; RenderLockRows(); shot(lf, ".exfat-progress.png");
+            DriveBusy.Leave("E:\\"); lock (reformats) reformats.Clear();
+            lockNotes["E:\\"] = "ล็อกแล้ว ถอดไปใช้ข้างนอกได้เลย";
+            sample[0].Fs = "NTFS"; sample[0].Locked = true; lockRows = sample;
+            lockBackups = new List<Backup> {
+                new Backup { Folder = folder, Label = "WORK", Bytes = 3L << 30, Files = 1234, Phase = Backup.Restored },
+                new Backup { Folder = folder + "_2", Label = "PHOTOS", Bytes = 700L << 20, Files = 88, Phase = Backup.Formatted } };
+            RenderLockRows(); shot(lf, ".exfat-done.png");
+            lockNotes.Clear(); lockBackups = new List<Backup>(); lf.Close();
+        }
+
         // ข้อความในหน้าต่าง (เรียกจาก thread ไหนก็ได้)
         void Say(string text)
         {
@@ -1592,8 +1894,12 @@ namespace UsbGuard
             var fs = DriveLock.Decide(new DriveInfo(root).DriveFormat);
             if (fs == FsAction.ExFat)
             {
-                Say("แฟลชไดรฟ์ " + dn + " เป็นแบบ exFAT ซึ่งล็อกไม่ได้ และแปลงเป็น NTFS ตรงๆ ไม่ได้\n\nถ้าต้องการล็อก:\n1. ก๊อปไฟล์ทั้งหมดไปไว้ในเครื่อง\n2. คลิกขวาที่ไดรฟ์ > Format > เลือก NTFS (ไฟล์ในไดรฟ์จะถูกลบ)\n3. ก๊อปไฟล์กลับ แล้วกดล็อก");
-                return "ยังไม่ได้ล็อก (exFAT)";
+                if (portable)
+                {
+                    Say("แฟลชไดรฟ์ " + dn + " เป็นแบบ exFAT ต้อง format เป็น NTFS ก่อนล็อก\nแบบพกพาทำให้ไม่ได้ ให้ล็อกจากโปรแกรมที่ติดตั้งในเครื่องของคุณ");
+                    return "ล็อกจากโปรแกรมที่ติดตั้งในเครื่องของคุณ";
+                }
+                return DoReformat(root);
             }
             if (fs == FsAction.Unsupported)
             {

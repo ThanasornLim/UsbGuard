@@ -268,7 +268,7 @@ try {
     }
 
     if ($Part -in "all", "exfat") {
-        Write-Host "`n== exFAT: ต้องปฏิเสธและไม่แตะไฟล์ =="
+        Write-Host "`n== exFAT ไม่ใส่ /reformat: ต้องปฏิเสธและไม่แตะไฟล์ (ขั้นตอน format อยู่ใน exfat_test.ps1) =="
         $v = New-Vhd "exfat" "exfat"; $d = $v.Drive
         New-Fixture $d
         $files = @("a.txt", "docs\b.txt", "docs\sub\c.bin"); $hashBefore = Hashes $d $files

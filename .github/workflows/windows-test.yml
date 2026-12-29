@@ -21,6 +21,7 @@ jobs:
           if (-not $p.WaitForExit(60000)) { $p.Kill(); throw "uipreview hung" }
           if (-not (Test-Path out\ui.lock.png)) { exit 1 }
           if (-not (Test-Path out\ui.portable-result.png)) { exit 1 }
+          if (-not (Test-Path out\ui.exfat-done.png)) { exit 1 }
       - uses: actions/upload-artifact@v4
         with:
           name: out
@@ -60,4 +61,20 @@ jobs:
         run: |
           [Console]::OutputEncoding = [Text.Encoding]::UTF8
           powershell -ExecutionPolicy Bypass -File test\portable_test.ps1 -Exe "$PWD\out\UsbGuard.exe"
+          exit $LASTEXITCODE
+  exfat:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: out
+          path: out
+      - name: exFAT backup, format, restore test (disposable VHDs)
+        shell: pwsh
+        run: |
+          [Console]::OutputEncoding = [Text.Encoding]::UTF8
+          pwsh -ExecutionPolicy Bypass -File test\exfat_test.ps1 -Exe "$PWD\out\UsbGuard.exe"
           exit $LASTEXITCODE
