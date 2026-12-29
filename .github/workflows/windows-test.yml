@@ -8,37 +8,33 @@ permissions:
 jobs:
   lock:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        exe: [source, v1.3.0]
+        part: [ntfs, fat32, edge, labels, busy, exfat]
     steps:
       - uses: actions/checkout@v4
-      - name: Get exe
-        shell: powershell
-        run: |
-          New-Item -ItemType Directory out | Out-Null
-          if ("${{ matrix.exe }}" -eq "source") { cmd /c ".\build.bat out\UsbGuard.exe" }
-          else { Invoke-WebRequest "https://github.com/${{ github.repository }}/releases/download/${{ matrix.exe }}/UsbGuard.exe" -OutFile out\UsbGuard.exe -UseBasicParsing }
-          if (-not (Test-Path out\UsbGuard.exe)) { exit 1 }
-          Get-FileHash out\UsbGuard.exe
       - name: Lock test (disposable VHDs)
         shell: powershell
         run: |
           [Console]::OutputEncoding = [Text.Encoding]::UTF8
-          powershell -ExecutionPolicy Bypass -File test\lock_test.ps1 -Exe "$PWD\out\UsbGuard.exe"
+          powershell -ExecutionPolicy Bypass -File test\lock_test.ps1 -Part ${{ matrix.part }}
           exit $LASTEXITCODE
-      - name: UI screenshots
-        if: always()
+  ui:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and take screenshots
         shell: powershell
         run: |
+          cmd /c ".\build.bat out\UsbGuard.exe"
+          Get-FileHash out\UsbGuard.exe
           $p = Start-Process out\UsbGuard.exe -ArgumentList "/uipreview", "$PWD\out\ui.png" -PassThru
           if (-not $p.WaitForExit(60000)) { $p.Kill(); throw "uipreview hung" }
-          Get-ChildItem out\*.png
           if (-not (Test-Path out\ui.lock.png)) { exit 1 }
       - uses: actions/upload-artifact@v4
-        if: always()
         with:
-          name: out-${{ matrix.exe }}
+          name: out
           path: out/
