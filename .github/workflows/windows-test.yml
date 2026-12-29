@@ -20,6 +20,7 @@ jobs:
           $p = Start-Process out\UsbGuard.exe -ArgumentList "/uipreview", "$PWD\out\ui.png" -PassThru
           if (-not $p.WaitForExit(60000)) { $p.Kill(); throw "uipreview hung" }
           if (-not (Test-Path out\ui.lock.png)) { exit 1 }
+          if (-not (Test-Path out\ui.portable-result.png)) { exit 1 }
       - uses: actions/upload-artifact@v4
         with:
           name: out
@@ -43,4 +44,20 @@ jobs:
         run: |
           [Console]::OutputEncoding = [Text.Encoding]::UTF8
           powershell -ExecutionPolicy Bypass -File test\lock_test.ps1 -Part ${{ matrix.part }} -Exe "$PWD\out\UsbGuard.exe"
+          exit $LASTEXITCODE
+  portable:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: out
+          path: out
+      - name: Portable mode test (disposable VHD)
+        shell: powershell
+        run: |
+          [Console]::OutputEncoding = [Text.Encoding]::UTF8
+          powershell -ExecutionPolicy Bypass -File test\portable_test.ps1 -Exe "$PWD\out\UsbGuard.exe"
           exit $LASTEXITCODE

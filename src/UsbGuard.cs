@@ -23,7 +23,7 @@ namespace UsbGuard
 {
     static class AppInfo
     {
-        public const string Version = "1.3.1";
+        public const string Version = "1.4.0";
         public const string Credit = "Win and the Gank";
         public static Icon GetIcon(int size)
         {
@@ -84,12 +84,22 @@ namespace UsbGuard
                 using (var ub = new Bitmap(uf.Width, uf.Height)) { using (var g = Graphics.FromImage(ub)) g.CopyFromScreen(uf.Location, Point.Empty, uf.Size); ub.Save(Path.ChangeExtension(args[1], ".update.png")); }
                 uf.Close();
                 f.Dispose();
+                Portable.Root = "E:\\";
+                var pf = new MainForm(false, true, true);
+                pf.Show(); pf.Activate(); Application.DoEvents(); Thread.Sleep(600); Application.DoEvents();
+                using (var pb = new Bitmap(pf.Width, pf.Height)) { using (var g = Graphics.FromImage(pb)) g.CopyFromScreen(pf.Location, Point.Empty, pf.Size); pb.Save(Path.ChangeExtension(args[1], ".portable.png")); }
+                pf.PreviewResult(); Application.DoEvents(); Thread.Sleep(600); Application.DoEvents();
+                using (var pb = new Bitmap(pf.Width, pf.Height)) { using (var g = Graphics.FromImage(pb)) g.CopyFromScreen(pf.Location, Point.Empty, pf.Size); pb.Save(Path.ChangeExtension(args[1], ".portable-result.png")); }
+                pf.Dispose();
                 Toast.Show("เจอไวรัสในแฟลชไดรฟ์ E: แต่ไม่ต้องห่วง!", "เราจัดการให้เรียบร้อยแล้ว กักไวรัสไว้ 6 ไฟล์ และกู้ไฟล์ที่โดนซ่อนกลับมาให้ 3 รายการ\nเปิดใช้งานแฟลชไดรฟ์ต่อได้เลย", 2, "Leelawadee UI", () => { });
                 Application.DoEvents(); Thread.Sleep(300); Application.DoEvents();
                 foreach (Form tf in Application.OpenForms.Cast<Form>().ToList())
                     using (var bmp = new Bitmap(tf.Width, tf.Height)) { tf.DrawToBitmap(bmp, new Rectangle(0, 0, tf.Width, tf.Height)); bmp.Save(Path.ChangeExtension(args[1], ".toast.png")); }
                 return 0;
             }
+
+            // เปิดจากแฟลชไดรฟ์ หรือ /portable X:  (ดู Portable.cs)
+            if (Portable.Wanted(args)) return Portable.Start(args);
 
             bool created;
             using (var m = new Mutex(true, "UsbGuard_SingleInstance", out created))
@@ -320,6 +330,8 @@ namespace UsbGuard
             }
             if (ExecExt.Contains(ext))
             {
+                // ตัว USB Guard เองที่ใส่ไว้ในไดรฟ์: เทียบด้วย SHA-256 ไม่ใช่ชื่อไฟล์
+                if (Portable.IsSelf(f)) return null;
                 // นามสกุลซ้อน เช่น photo.jpg.exe
                 string inner = Path.GetExtension(noExt);
                 if (DocExt.Contains(inner, StringComparer.OrdinalIgnoreCase)) return "ไฟล์ปลอมนามสกุล (" + name + ")";
@@ -481,6 +493,7 @@ namespace UsbGuard
     {
         readonly Action<string> log;
         public PcGuard(Action<string> log) { this.log = log; }
+        public readonly List<string> Failed = new List<string>();   // สิ่งที่พยายามจัดการแล้วไม่สำเร็จ
 
         static readonly string[] BadCmd = { "wscript", "cscript", ".vbs", ".vbe", ".js ", ".js\"", ".jse", ".wsf", "mshta" };
 
@@ -560,11 +573,12 @@ namespace UsbGuard
                             log("[หยุด process] " + name + " : " + cmd);
                             n++;
                         }
-                        catch { }
+                        catch (ArgumentException) { }   // จบไปเองแล้ว
+                        catch (Exception ex) { Failed.Add("หยุดโปรแกรม " + name + " ไม่ได้: " + ex.Message); }
                     }
                 }
             }
-            catch (Exception ex) { log("ตรวจ process ไม่ได้: " + ex.Message); }
+            catch (Exception ex) { log("ตรวจ process ไม่ได้: " + ex.Message); Failed.Add("ตรวจโปรแกรมที่กำลังทำงานไม่ได้"); }
             return n;
         }
 
@@ -601,7 +615,7 @@ namespace UsbGuard
                         }
                     }
                 }
-                catch { }
+                catch (Exception ex) { Failed.Add("ล้าง " + hive.Name + "\\" + path + " ไม่ได้: " + ex.Message); }
             }
             return n;
         }
@@ -621,7 +635,7 @@ namespace UsbGuard
                         bad = BadCmd.Any(w => t.Contains(w.Trim('"', ' ')));
                     }
                     if (!bad) continue;
-                    MoveToQuarantine(f);
+                    if (!MoveToQuarantine(f)) continue;
                     log("[ลบ startup] " + f);
                     n++;
                 }
@@ -640,12 +654,12 @@ namespace UsbGuard
                 {
                     string ext = Path.GetExtension(token).ToLowerInvariant();
                     if ((ext == ".vbs" || ext == ".js" || ext == ".vbe" || ext == ".jse" || ext == ".wsf" || ext == ".hta") && File.Exists(token))
-                    { MoveToQuarantine(token); log("[กักกัน] " + token); }
+                    { if (MoveToQuarantine(token)) log("[กักกัน] " + token); }
                 }
             }
         }
 
-        void MoveToQuarantine(string f)
+        bool MoveToQuarantine(string f)
         {
             try
             {
@@ -653,17 +667,25 @@ namespace UsbGuard
                 Directory.CreateDirectory(q);
                 File.SetAttributes(f, FileAttributes.Normal);
                 string dest = Path.Combine(q, Path.GetFileName(f) + ".quarantine");
-                File.Copy(f, dest, true); File.Delete(f);
+                // ชื่อซ้ำในวินาทีเดียวกันห้ามเขียนทับของเดิม
+                for (int i = 1; File.Exists(dest); i++) dest = Path.Combine(q, Path.GetFileName(f) + "_" + i + ".quarantine");
+                File.Copy(f, dest); File.Delete(f);
                 File.AppendAllText(Path.Combine(q, "index.txt"), dest + "\t<- " + f + Environment.NewLine);
+                return true;
             }
-            catch { }
+            catch (Exception ex)
+            {
+                log("ผิดพลาด: กักไม่ได้ " + f + " : " + ex.Message);
+                Failed.Add("กักไฟล์ไม่ได้: " + f);
+                return false;
+            }
         }
     }
 
     // ======================================================================
     //  UI: หน้าต่างหลัก + System tray + ดักการเสียบ USB
     // ======================================================================
-    class MainForm : Form
+    partial class MainForm : Form
     {
         const int WM_DEVICECHANGE = 0x0219, DBT_DEVICEARRIVAL = 0x8000, DBT_DEVICEREMOVECOMPLETE = 0x8004, DBT_DEVTYP_VOLUME = 2;
         readonly NotifyIcon tray = new NotifyIcon();
@@ -683,10 +705,12 @@ namespace UsbGuard
         readonly string logFile;
         bool reallyExit;
 
-        readonly bool preview;
+        readonly bool preview, portable;
         public MainForm(bool startHidden) : this(startHidden, false) { }
-        public MainForm(bool startHidden, bool preview)
+        public MainForm(bool startHidden, bool preview) : this(startHidden, preview, false) { }
+        public MainForm(bool startHidden, bool preview, bool portable)
         {
+            this.portable = portable;
             this.preview = preview;
             this.startHidden = startHidden;
             Directory.CreateDirectory(Scanner.DataDir);
@@ -735,6 +759,8 @@ namespace UsbGuard
             header.Controls.AddRange(new Control[] { badge, lblStatus, lblSub, lblCount, btnCancel, lblStep, marquee });
             header.Resize += (s, e) => { lblCount.Location = new Point(header.Width - lblCount.Width - 28, 20); btnCancel.Location = new Point(header.Width - btnCancel.Width - 28, 66); };
             SetStatus(Status.Safe, null, null);
+
+            if (portable) { BuildPortable(); return; }
 
             // ---------- เนื้อหา ----------
             var body = new Panel { Dock = DockStyle.Fill, Padding = new Padding(24, 20, 24, 12), BackColor = Theme.Bg };
@@ -1092,11 +1118,13 @@ namespace UsbGuard
                     revertTimer.Tick += (s2, e2) => { revertTimer.Stop(); SetStatus(Status.Safe, null, null); };
                 }
                 revertTimer.Stop();
-                if (st != Status.Busy && title != null) { revertTimer.Interval = st == Status.Warn ? 60000 : 15000; revertTimer.Start(); }
-                Color c = st == Status.Safe ? Theme.Safe : st == Status.Busy ? Theme.Primary : Theme.Warn;
+                // แบบพกพา: ผลลัพธ์ค้างไว้ให้อ่าน และสถานะว่างต้องไม่บอกว่าเครื่องปลอดภัย
+                bool idle = portable && st == Status.Safe && title == null;
+                if (!portable && st != Status.Busy && title != null) { revertTimer.Interval = st == Status.Warn ? 60000 : 15000; revertTimer.Start(); }
+                Color c = idle ? Theme.Primary : st == Status.Safe ? Theme.Safe : st == Status.Busy ? Theme.Primary : Theme.Warn;
                 header.BackColor = c; badge.Color = c; badge.Mode = (int)st; badge.Invalidate();
-                lblStatus.Text = title ?? (st == Status.Safe ? "เครื่องของคุณปลอดภัย" : st == Status.Busy ? "กำลังสแกน..." : "พบไวรัสและล้างเรียบร้อย");
-                lblSub.Text = sub ?? (st == Status.Safe ? "กำลังป้องกันอยู่ · เสียบแฟลชไดรฟ์ได้เลย ระบบจะสแกนให้อัตโนมัติ"
+                lblStatus.Text = title ?? (idle ? "USB Guard แบบพกพา" : st == Status.Safe ? "เครื่องของคุณปลอดภัย" : st == Status.Busy ? "กำลังสแกน..." : "พบไวรัสและล้างเรียบร้อย");
+                lblSub.Text = sub ?? (idle ? PortableIdle : st == Status.Safe ? "กำลังป้องกันอยู่ · เสียบแฟลชไดรฟ์ได้เลย ระบบจะสแกนให้อัตโนมัติ"
                                     : st == Status.Busy ? "อย่าเพิ่งเปิดไฟล์ในแฟลชไดรฟ์จนกว่าจะสแกนเสร็จ"
                                     : "ไฟล์อันตรายถูกย้ายไปกักกันแล้ว ไฟล์งานของคุณถูกกู้กลับมา");
                 lblCount.Text = "จับไวรัสได้ทั้งหมด  " + GetSetting("TotalThreats", 0) + "  ไฟล์";
@@ -1245,7 +1273,8 @@ namespace UsbGuard
         protected override void WndProc(ref Message m)
         {
             if (m.Msg == WM_DEVICECHANGE && m.WParam.ToInt32() == DBT_DEVICEREMOVECOMPLETE) RefreshLockWindow();
-            if (m.Msg == WM_DEVICECHANGE && m.WParam.ToInt32() == DBT_DEVICEARRIVAL && m.LParam != IntPtr.Zero)
+            if (portable && m.Msg == WM_DEVICECHANGE && m.WParam.ToInt32() == DBT_DEVICEARRIVAL) RefreshLockWindow();   // ไม่สแกนไดรฟ์อื่นเอง
+            else if (m.Msg == WM_DEVICECHANGE && m.WParam.ToInt32() == DBT_DEVICEARRIVAL && m.LParam != IntPtr.Zero)
             {
                 int type = System.Runtime.InteropServices.Marshal.ReadInt32(m.LParam, 4);
                 if (type == DBT_DEVTYP_VOLUME)
@@ -1312,7 +1341,8 @@ namespace UsbGuard
         {
             Cancel.Requested = false;
             SetStatus(Status.Busy, "กำลังสแกน " + root.TrimEnd('\\') + " ...", null);
-            AddCount(pc.CleanPc()); // หยุดไวรัสที่อาจรันอยู่ก่อน
+            // หยุดไวรัสที่อาจรันอยู่ก่อน (แบบพกพาจะแก้เครื่องเฉพาะตอนกด "ล้างไวรัส" และยืนยันแล้ว)
+            if (!portable) AddCount(pc.CleanPc());
             var sc = new Scanner(Log);
             sc.Progress = (n, file) => { if (IsHandleCreated) BeginInvoke(new Action(() => { if (busy) lblStep.Text = "▸ ตรวจไปแล้ว " + n.ToString("N0") + " ไฟล์  ·  " + Path.GetFileName(file); })); };
             var r = sc.ScanDrive(root, chkDefender.Checked);
@@ -1323,7 +1353,7 @@ namespace UsbGuard
                 return r;
             }
             if (r.Threats > 0) SetStatus(Status.Warn, "พบไวรัสใน " + root.TrimEnd('\\') + " และล้างแล้ว", "กักกัน " + r.Threats + " ไฟล์ · กู้ไฟล์ที่ถูกซ่อนกลับมา " + r.Restored + " รายการ");
-            else SetStatus(Status.Safe, root.TrimEnd('\\') + " ปลอดภัย", r.Restored > 0 ? "กู้ไฟล์ที่ถูกซ่อนกลับมา " + r.Restored + " รายการ" : "ไม่พบสิ่งผิดปกติ · กำลังป้องกันอยู่");
+            else SetStatus(Status.Safe, root.TrimEnd('\\') + " ปลอดภัย", r.Restored > 0 ? "กู้ไฟล์ที่ถูกซ่อนกลับมา " + r.Restored + " รายการ" : portable ? "ไม่พบสิ่งผิดปกติในแฟลชไดรฟ์" : "ไม่พบสิ่งผิดปกติ · กำลังป้องกันอยู่");
             string dn = root.TrimEnd('\\');
             if (r.Threats > 0) Notify("เจอไวรัสในแฟลชไดรฟ์ " + dn + " แต่ไม่ต้องห่วง!",
                 "เราจัดการให้เรียบร้อยแล้ว กักไวรัสไว้ " + r.Threats + " ไฟล์" + (r.Restored > 0 ? " และกู้ไฟล์ที่โดนซ่อนกลับมาให้ " + r.Restored + " รายการ" : "") + "\nเปิดใช้งานแฟลชไดรฟ์ต่อได้เลย", true);
@@ -1394,6 +1424,7 @@ namespace UsbGuard
                 lockRows = new List<DriveRow> {
                     new DriveRow { Root = "E:\\", Name = "WORK", Size = "14.9 GB", Fs = "FAT32" },
                     new DriveRow { Root = "F:\\", Name = "BACKUP", Size = "58.6 GB", Fs = "NTFS", Locked = true } };
+                if (portable) lockRows.RemoveAt(1);
                 RenderLockRows(); return;
             }
             int seq = ++lockSeq;
@@ -1401,6 +1432,7 @@ namespace UsbGuard
             Async(() =>
             {
                 var rows = ReadDriveRows(cached);
+                if (portable) rows = rows.Where(r => r.Root.Equals(Portable.Root, StringComparison.OrdinalIgnoreCase)).ToList();
                 BeginInvoke(new Action(() =>
                 {
                     if (seq != lockSeq) return;
@@ -1452,6 +1484,7 @@ namespace UsbGuard
         Control LockRow(DriveRow row, int width)
         {
             var job = DriveBusy.Get(row.Root);
+            string root = row.Root; bool locked = row.Locked;
             var p = new RoundPanel { Width = width, Height = 112, Margin = new Padding(0, 0, 0, 10) };
             int tw = width - 196;
             var title = new Label { Text = row.Root.TrimEnd('\\') + "  " + (string.IsNullOrEmpty(row.Name) ? "แฟลชไดรฟ์" : row.Name), Font = new Font(uiFont, 12.5f, FontStyle.Bold), ForeColor = Theme.Text,
@@ -1467,9 +1500,14 @@ namespace UsbGuard
             go.Bounds = new Rectangle(width - 166, 24, 150, 56);
             go.Enabled = job == null;
             if (job != null) go.BackColor = Theme.Border;
-            string root = row.Root; bool locked = row.Locked;
             go.Click += (s, e) => StartLockJob(root, !locked);
             p.Controls.AddRange(new Control[] { title, state, info, go });
+            if (!portable && job == null && !row.Locked)
+            {
+                var put = new LinkLabel { Text = "ใส่ USB Guard ลงไดรฟ์นี้", AutoSize = true, Location = new Point(width - 166, 86), LinkColor = Theme.Primary, BackColor = Color.White, Font = new Font(uiFont, 8.75f) };
+                put.Click += (s, e) => PutOnDrive(root);
+                p.Controls.Add(put);
+            }
             if (job != null && (job.Action == DriveBusy.Scanning || job.Detail == PreLockScan))
             {
                 var cancel = new LinkLabel { Text = "ยกเลิกการสแกน", AutoSize = true, Location = new Point(width - 140, 86), LinkColor = Theme.Muted, BackColor = Color.White, Font = new Font(uiFont, 8.75f) };
@@ -1479,8 +1517,31 @@ namespace UsbGuard
             return p;
         }
 
+        void PutOnDrive(string root)
+        {
+            if (!DriveBusy.TryEnter(root, DriveBusy.Locking)) return;   // กันล็อก/สแกนซ้อน และกันปิดโปรแกรมกลางคัน
+            DriveBusy.Update(root, DriveBusy.Locking, "กำลังก๊อป USB Guard...");
+            lockNotes.Remove(root);
+            Async(() =>
+            {
+                string note = "ใส่ USB Guard ไม่สำเร็จ";
+                try
+                {
+                    if (DriveLock.IsLocked(root)) { note = "ล็อกอยู่ ปลดล็อกก่อน"; return; }
+                    Log("ใส่ USB Guard ลง " + Portable.CopyToDrive(root));
+                    note = "ใส่แล้ว: เปิด " + root + "UsbGuard\\UsbGuard.exe";
+                }
+                catch (Exception ex) { Log("ผิดพลาด: ใส่ USB Guard ไม่สำเร็จ: " + ex.Message); Say("ใส่ USB Guard ลงไดรฟ์ไม่สำเร็จ\n\n" + ex.Message); }
+                finally { BeginInvoke(new Action(() => { lockNotes[root] = note; DriveBusy.Leave(root); })); }
+            });
+        }
+
         void StartLockJob(string root, bool locking)
         {
+            if (cleaning) return;
+            if (portable && !locking && !pcCleaned && MessageBox.Show(Owner4Dialog(),
+                "ยังไม่ได้ล้างเครื่องนี้ ถ้าเครื่องมีไวรัส มันอาจเขียนลงแฟลชไดรฟ์ทันทีที่ปลดล็อก\n\nแนะนำให้กด \"ล้างไวรัสในเครื่องนี้\" ก่อน ยืนยันจะปลดล็อกเลยไหม?",
+                "ปลดล็อก", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
             if (!DriveBusy.TryEnter(root, locking ? DriveBusy.Locking : DriveBusy.Unlocking)) return;
             lockNotes.Remove(root);
             Async(() =>
@@ -1577,6 +1638,7 @@ namespace UsbGuard
             // โหมด preview ไม่เขียนลงไฟล์ log จริง, ใช้ปี ค.ศ. เสมอ
             if (!preview) try { File.AppendAllText(logFile, DateTime.Now.ToString("yyyy-MM-dd ", System.Globalization.CultureInfo.InvariantCulture) + line + Environment.NewLine); } catch { }
             if (!IsHandleCreated) return;
+            if (portable) { BeginInvoke(new Action(() => { if (busy) lblStep.Text = "▸ " + s.Trim('=', ' '); })); return; }
             Color c = s.Contains("[กักกัน]") || s.Contains("[ลบ startup]") || s.Contains("[หยุด process]") || s.Contains("พบภัย") && !s.Contains("พบภัย 0") ? Theme.Warn
                     : s.Contains("ผิดพลาด") ? Color.FromArgb(200, 40, 40)
                     : s.StartsWith("===") ? Theme.Primary : Theme.Text;
@@ -1616,10 +1678,11 @@ namespace UsbGuard
                 : Schtasks("/Delete /F /TN " + TaskName);
             if (on && rc != 0) Log("ตั้งให้เปิดเองตอนเปิดเครื่องไม่สำเร็จ (schtasks รหัส " + rc + ")");
         }
-        string GetSettingStr(string n) { using (var k = Registry.CurrentUser.CreateSubKey(CfgKey)) return k.GetValue(n) as string; }
-        void SaveSettingStr(string n, string v) { using (var k = Registry.CurrentUser.CreateSubKey(CfgKey)) k.SetValue(n, v); }
-        int GetSetting(string n, int def) { using (var k = Registry.CurrentUser.CreateSubKey(CfgKey)) return Convert.ToInt32(k.GetValue(n, def)); }
-        void SaveSetting(string n, int v) { using (var k = Registry.CurrentUser.CreateSubKey(CfgKey)) k.SetValue(n, v, RegistryValueKind.DWord); }
+        // แบบพกพาไม่เก็บการตั้งค่าลง registry ของเครื่องที่ไปเสียบ
+        string GetSettingStr(string n) { if (portable) return null; using (var k = Registry.CurrentUser.CreateSubKey(CfgKey)) return k.GetValue(n) as string; }
+        void SaveSettingStr(string n, string v) { if (portable) return; using (var k = Registry.CurrentUser.CreateSubKey(CfgKey)) k.SetValue(n, v); }
+        int GetSetting(string n, int def) { if (portable) return def; using (var k = Registry.CurrentUser.CreateSubKey(CfgKey)) return Convert.ToInt32(k.GetValue(n, def)); }
+        void SaveSetting(string n, int v) { if (portable) return; using (var k = Registry.CurrentUser.CreateSubKey(CfgKey)) k.SetValue(n, v, RegistryValueKind.DWord); }
     }
 
     // ======================================================================

@@ -15,6 +15,7 @@ namespace UsbGuard
     {
         public List<string> Fixed = new List<string>();     // แก้ให้แล้ว
         public List<string> Apps = new List<string>();      // โปรแกรมน่ารำคาญที่ติดตั้งอยู่ (ให้ผู้ใช้ถอนเอง)
+        public List<string> Failed = new List<string>();    // ทำไม่สำเร็จ ต้องทำเอง
     }
 
     // ปุ่ม "ยกเลิก" ตั้งค่านี้ งานที่ทำอยู่จะหยุดที่จุดตรวจถัดไป
@@ -24,6 +25,16 @@ namespace UsbGuard
     {
         readonly Action<string> log;
         public PcCheck(Action<string> log) { this.log = log; }
+        public bool PortableMode;   // เครื่องคนอื่น: ไม่เปลี่ยนการตั้งค่า Defender และไม่แตะโปรแกรมความปลอดภัย
+        CheckReport report;
+
+        // อยู่ในรายชื่อน่ารำคาญ แต่เป็นโปรแกรมความปลอดภัย: แจ้งให้ถอนเองเท่านั้น
+        static readonly string[] SecurityNames = { "360 total security", "tencent pc manager", "kingsoft", "windows defender" };
+        bool Keep(string s)
+        {
+            string l = (s ?? "").ToLowerInvariant();
+            return PortableMode && SecurityNames.Any(n => l.Contains(n));
+        }
 
         // ชื่อ adware / PUP ที่เจอบ่อย (ตัวพิมพ์เล็ก)
         static readonly string[] PupNames = {
@@ -40,14 +51,14 @@ namespace UsbGuard
 
         public CheckReport Run()
         {
-            var r = new CheckReport();
+            var r = report = new CheckReport();
             log("=== ตรวจเครื่อง: หาโปรแกรมน่ารำคาญ ===");
             Step("ตรวจ shortcut เบราว์เซอร์", () => FixBrowserShortcuts(r));
             Step("ตรวจรายการเปิดอัตโนมัติ", () => FixStartupPups(r));
             Step("ตรวจงานตั้งเวลา (Task Scheduler)", () => FixTasks(r));
             Step("ตรวจโปรแกรมแอบใช้ CPU (miner)", () => FixMiners(r));
             Step("ตรวจโปรแกรมที่ติดตั้งไว้", () => FindPupApps(r));
-            Step("เปิดการบล็อกโปรแกรมพ่วงของ Windows Defender", EnablePua);
+            if (!PortableMode) Step("เปิดการบล็อกโปรแกรมพ่วงของ Windows Defender", EnablePua);
             if (Cancel.Requested) { log("=== ยกเลิกการตรวจเครื่องแล้ว (สิ่งที่แก้ไปก่อนหน้ายังมีผล) ==="); return r; }
             log("=== ตรวจเครื่องเสร็จ: แก้ " + r.Fixed.Count + " รายการ, โปรแกรมน่ารำคาญที่ควรถอน " + r.Apps.Count + " ตัว ===");
             return r;
@@ -57,7 +68,7 @@ namespace UsbGuard
         {
             if (Cancel.Requested) return;
             log(name + " ...");
-            try { a(); } catch (Exception ex) { log("  ข้าม (" + ex.Message + ")"); }
+            try { a(); } catch (Exception ex) { log("  ข้าม (" + ex.Message + ")"); report.Failed.Add(name + " (" + ex.Message + ")"); }
         }
 
         static bool IsPup(string s)
@@ -126,7 +137,7 @@ namespace UsbGuard
                         foreach (var v in k.GetValueNames())
                         {
                             string cmd = Convert.ToString(k.GetValue(v));
-                            if (v == "UsbGuard" || !(BadPath(cmd) || IsPup(v))) continue;
+                            if (v == "UsbGuard" || !(BadPath(cmd) || IsPup(v)) || Keep(v) || Keep(cmd)) continue;
                             File.AppendAllText(Path.Combine(Scanner.DataDir, "removed_startup.txt"),
                                 DateTime.Now + "\t" + hive.Name + "\\" + path + "\t" + v + "\t" + cmd + Environment.NewLine);
                             k.DeleteValue(v);
@@ -156,9 +167,13 @@ namespace UsbGuard
                 bool bad = IsPup(name) || IsPup(run) || BadPath(run)
                     || l.Contains("wscript") || l.Contains("cscript") || l.Contains("mshta")
                     || (l.Contains("powershell") && (l.Contains(" -enc") || l.Contains("-encodedcommand") || l.Contains("hidden")));
-                if (!bad) continue;
+                if (!bad || Keep(name) || Keep(run)) continue;
                 done.Add(name);
-                if (Schtasks("/Change /TN \"" + name + "\" /DISABLE") == 0)
+                // จดไว้ก่อนปิด จะได้เปิดคืนได้
+                File.AppendAllText(Path.Combine(Scanner.DataDir, "disabled_tasks.txt"),
+                    DateTime.Now + "\t" + name + "\t" + run + "\tเปิดคืน: schtasks /Change /TN \"" + name + "\" /ENABLE" + Environment.NewLine);
+                if (Schtasks("/Change /TN \"" + name + "\" /DISABLE") != 0) { log("  ปิดงานตั้งเวลาไม่ได้: " + name); r.Failed.Add("ปิดงานตั้งเวลา " + name.TrimStart('\\')); }
+                else
                 {
                     string msg = "ปิดงานตั้งเวลาที่น่าสงสัย: " + name.TrimStart('\\');
                     r.Fixed.Add(msg); log("[แก้แล้ว] " + msg + "  (" + run + ")");
@@ -209,6 +224,8 @@ namespace UsbGuard
                     if (cores < 1.5 && !minerNames.Any(n => pn.Contains(n))) continue;
                     string exe = p.MainModule.FileName;
                     string l = exe.ToLowerInvariant();
+                    // MsMpEng อยู่ใน ProgramData และกิน CPU สูงตอนสแกน ห้ามแตะ รวมถึงตัวเราเอง
+                    if (l.Contains("\\windows defender\\") || p.Id == Process.GetCurrentProcess().Id) continue;
                     bool knownMiner = new[] { "xmrig", "nicehash", "phoenixminer", "nbminer", "t-rex", "lolminer", "cpuminer", "minerd" }.Any(n => l.Contains(n));
                     bool oddPlace = l.Contains("\\appdata\\") || l.Contains("\\temp\\") || l.Contains("\\programdata\\") || l.Contains("\\users\\public\\");
                     if (!(knownMiner || (cores > 1.5 && oddPlace && p.MainWindowHandle == IntPtr.Zero))) continue;
