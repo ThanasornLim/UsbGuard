@@ -623,6 +623,7 @@ namespace UsbGuard
         int CleanStartupFolder(string dir)
         {
             int n = 0;
+            if (!Directory.Exists(dir)) return 0;
             try
             {
                 foreach (var f in Directory.GetFiles(dir))
@@ -640,7 +641,7 @@ namespace UsbGuard
                     n++;
                 }
             }
-            catch { }
+            catch (Exception ex) { Failed.Add("ตรวจโฟลเดอร์เปิดอัตโนมัติ " + dir + " ไม่ได้: " + ex.Message); }
             return n;
         }
 
@@ -1352,12 +1353,19 @@ namespace UsbGuard
                 SetStatus(Status.Warn, "ยกเลิกการสแกน " + root.TrimEnd('\\') + " แล้ว", "ยังตรวจไม่ครบ แนะนำให้กด \"สแกนแฟลชไดรฟ์\" ใหม่ก่อนเปิดไฟล์");
                 return r;
             }
+            // แบบพกพา: เครื่องที่ไม่มี Defender พร้อมใช้ ห้ามขึ้นว่าปลอดภัย
+            string weak = portable && chkDefender.Checked ? Defender.Read().Problem : null;
+            if (r.Threats == 0 && weak != null)
+            {
+                SetStatus(Status.Warn, "ไม่พบภัยตามกฎของ USB Guard", "ยืนยันไม่ได้ว่าปลอดภัย: " + weak);
+                return r;
+            }
             if (r.Threats > 0) SetStatus(Status.Warn, "พบไวรัสใน " + root.TrimEnd('\\') + " และล้างแล้ว", "กักกัน " + r.Threats + " ไฟล์ · กู้ไฟล์ที่ถูกซ่อนกลับมา " + r.Restored + " รายการ");
             else SetStatus(Status.Safe, root.TrimEnd('\\') + " ปลอดภัย", r.Restored > 0 ? "กู้ไฟล์ที่ถูกซ่อนกลับมา " + r.Restored + " รายการ" : portable ? "ไม่พบสิ่งผิดปกติในแฟลชไดรฟ์" : "ไม่พบสิ่งผิดปกติ · กำลังป้องกันอยู่");
             string dn = root.TrimEnd('\\');
             if (r.Threats > 0) Notify("เจอไวรัสในแฟลชไดรฟ์ " + dn + " แต่ไม่ต้องห่วง!",
                 "เราจัดการให้เรียบร้อยแล้ว กักไวรัสไว้ " + r.Threats + " ไฟล์" + (r.Restored > 0 ? " และกู้ไฟล์ที่โดนซ่อนกลับมาให้ " + r.Restored + " รายการ" : "") + "\nเปิดใช้งานแฟลชไดรฟ์ต่อได้เลย", true);
-            else if (!quietWhenClean) Notify("แฟลชไดรฟ์ " + dn + " ปลอดภัย ใช้งานได้เลย", r.Restored > 0 ? "กู้ไฟล์ที่โดนซ่อนกลับมาให้ " + r.Restored + " รายการ" : "ตรวจแล้ว ไม่พบไวรัส", false);
+            else if (!quietWhenClean && !portable) Notify("แฟลชไดรฟ์ " + dn + " ปลอดภัย ใช้งานได้เลย", r.Restored > 0 ? "กู้ไฟล์ที่โดนซ่อนกลับมาให้ " + r.Restored + " รายการ" : "ตรวจแล้ว ไม่พบไวรัส", false);
             return r;
         }
 

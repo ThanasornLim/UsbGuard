@@ -59,6 +59,10 @@ namespace UsbGuard
                 string drive = i >= 0 && i + 1 < args.Length ? args[i + 1] : Path.GetPathRoot(Application.ExecutablePath);
                 // สำเนาในเครื่องยังต้องเปิดได้แม้ถอดแฟลชไดรฟ์ไปแล้ว จึงตรวจว่าเป็นแฟลชไดรฟ์จริงเฉพาะตัวแรก
                 Root = isCopy ? DriveLock.NormalizeRoot(drive) : DriveLock.RequireUsable(drive, allowFixed);
+                // ผู้ใช้ทั่วไปสร้างโฟลเดอร์ใน ProgramData ได้: ห้ามเขียนกักกัน/บันทึกผ่าน junction ที่ถูกวางดักไว้
+                foreach (var d in new[] { Scanner.DataDir, Scanner.QuarantineDir })
+                    if (Directory.Exists(d) && (File.GetAttributes(d) & FileAttributes.ReparsePoint) != 0)
+                        throw new IOException("โฟลเดอร์ " + d + " ผิดปกติ (ถูกทำเป็นทางลัดไปที่อื่น) ลบหรือเปลี่ยนชื่อก่อน");
                 RemoveLeftovers(ownDir);
                 if (!isCopy) { Relaunch(args); return 0; }
             }
@@ -204,6 +208,7 @@ namespace UsbGuard
         public bool Available;      // สั่งสแกนได้
         public string Problem;      // ทำไมถึงเชื่อผลว่า "ไม่พบไวรัส" ไม่ได้ (null = ปกติ)
         public string SignatureDate = "";
+        public bool SignatureOld = true;   // เก่ากว่า 7 วัน
 
         static string Exe { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Windows Defender", "MpCmdRun.exe"); } }
 
@@ -225,7 +230,12 @@ namespace UsbGuard
                     bool on = Convert.ToBoolean(st["AMServiceEnabled"]) && Convert.ToBoolean(st["AntivirusEnabled"])
                         && mode.IndexOf("Passive", StringComparison.OrdinalIgnoreCase) < 0;
                     object date = st["AntivirusSignatureLastUpdated"];
-                    if (date != null) d.SignatureDate = ManagementDateTimeConverter.ToDateTime((string)date).ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
+                    if (date != null)
+                    {
+                        var updatedOn = ManagementDateTimeConverter.ToDateTime((string)date);
+                        d.SignatureDate = updatedOn.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
+                        d.SignatureOld = (DateTime.Now - updatedOn).TotalDays > 7;
+                    }
                     d.Available = on;
                     if (!on) d.Problem = "Windows Defender ถูกปิดอยู่ หรือมีโปรแกรมแอนติไวรัสอื่นทำงานแทน";
                     else if (!Convert.ToBoolean(st["RealTimeProtectionEnabled"])) d.Problem = "การป้องกันแบบเรียลไทม์ของ Windows Defender ปิดอยู่";
@@ -247,7 +257,7 @@ namespace UsbGuard
                 return string.Join(", ", Query(@"root\SecurityCenter2", "SELECT displayName FROM AntiVirusProduct")
                     .Select(o => Convert.ToString(o["displayName"])).Where(n => n.IndexOf("Defender", StringComparison.OrdinalIgnoreCase) < 0).Distinct().ToArray());
             }
-            catch (ManagementException) { return ""; }   // Windows Server ไม่มี SecurityCenter2
+            catch (Exception) { return ""; }   // เป็นข้อมูลเสริมเท่านั้น (Windows Server ไม่มี SecurityCenter2)
         }
 
         // คืน exit code, -1 = ยกเลิกหรือหมดเวลา
@@ -279,9 +289,8 @@ namespace UsbGuard
         }
 
         // done = สแกนจนจบจริง, found = ชื่อภัยที่เจอรอบนี้, active = ภัยที่ยังจัดการไม่ได้
-        public void QuickScan(Action<string> log, out bool done, out List<string> found, out List<string> active)
+        public void QuickScan(Action<string> log, DateTime start, out bool done, out List<string> found, out List<string> active)
         {
-            var start = DateTime.Now.AddSeconds(-5);
             var o = new StringBuilder();
             int code = Run("-Scan -ScanType 1", 60, o);
             if (code == -1) { var c = new StringBuilder(); Cancel.Requested = false; Run("-Scan -Cancel", 1, c); Cancel.Requested = true; }
@@ -296,8 +305,7 @@ namespace UsbGuard
                 var names = threats.GroupBy(t => Convert.ToInt64(t["ThreatID"])).ToDictionary(g => g.Key, g => Convert.ToString(g.First()["ThreatName"]));
                 foreach (var t in Query(Ns, "SELECT * FROM MSFT_MpThreatDetection"))
                 {
-                    object when = t["InitialDetectionTime"];
-                    if (when == null || ManagementDateTimeConverter.ToDateTime((string)when) < start) continue;
+                    if (!new[] { "InitialDetectionTime", "LastThreatStatusChangeTime" }.Any(k => t[k] != null && ManagementDateTimeConverter.ToDateTime((string)t[k]) >= start)) continue;
                     string n; if (!names.TryGetValue(Convert.ToInt64(t["ThreatID"]), out n)) n = "ภัยคุกคามรหัส " + t["ThreatID"];
                     if (!found.Contains(n)) found.Add(n);
                 }
@@ -336,7 +344,8 @@ namespace UsbGuard
         readonly Action<int, State> mark;
         public CleanRun(Action<string> log, Action<int, State> mark) { this.log = log; this.mark = mark; }
 
-        public bool Cancelled, Warn, OfferOffline, PcCleaned;
+        public bool Cancelled, OfferOffline, PcCleaned;
+        public bool Warn = true;
         public string Title, Sub;
         public List<string> Lines = new List<string>();     // สรุปผล
 
@@ -345,6 +354,20 @@ namespace UsbGuard
         Defender defender;
         bool updated, scanned;
         int stopped;
+
+        // ใส่รหัส admin คนอื่นตอนถาม UAC: HKCU และ Startup จะเป็นของบัญชี admin ไม่ใช่ของคนที่ใช้เครื่อง
+        static bool OtherUserLoggedOn()
+        {
+            int session = Process.GetCurrentProcess().SessionId;
+            using (var s = new ManagementObjectSearcher("SELECT * FROM Win32_Process WHERE Name='explorer.exe' AND SessionId=" + session))
+                foreach (ManagementObject o in s.Get())
+                {
+                    var owner = new object[1];
+                    if (Convert.ToInt32(o.InvokeMethod("GetOwnerSid", owner)) == 0)
+                        return !WindowsIdentity.GetCurrent().User.Value.Equals((string)owner[0], StringComparison.OrdinalIgnoreCase);
+                }
+            return false;
+        }
 
         bool Step(int i, Func<bool> work)
         {
@@ -361,12 +384,15 @@ namespace UsbGuard
         public void Execute()
         {
             Cancel.Requested = false;
+            var start = DateTime.Now.AddSeconds(-5);   // นับภัยที่ Defender เจอตั้งแต่เริ่มล้าง ไม่ใช่แค่ตอนสแกน
             bool pcOk = Step(0, () =>
             {
                 var pc = new PcGuard(log);
                 stopped = pc.CleanPc();
                 failed.AddRange(pc.Failed);
-                return pc.Failed.Count == 0;
+                if (OtherUserLoggedOn())
+                    failed.Add("โปรแกรมรันด้วยบัญชีคนละบัญชีกับผู้ที่ล็อกอินอยู่ จึงไม่ได้ตรวจรายการเปิดอัตโนมัติของผู้ใช้นั้น (ล็อกอินด้วยบัญชี admin ของผู้ใช้เองแล้วล้างใหม่)");
+                return failed.Count == 0;
             });
             bool checkOk = Step(1, () =>
             {
@@ -378,11 +404,11 @@ namespace UsbGuard
             if (defender.Available)
             {
                 Step(2, () => updated = defender.UpdateSignatures(log));
-                Step(3, () => { defender.QuickScan(log, out scanned, out found, out active); return scanned; });
+                Step(3, () => { defender.QuickScan(log, start, out scanned, out found, out active); return scanned; });
             }
             else { mark(2, State.Skipped); mark(3, State.Skipped); }
             Cancelled = Cancel.Requested;
-            PcCleaned = !Cancelled && pcOk && checkOk && active.Count == 0;
+            PcCleaned = !Cancelled && pcOk && checkOk && defender.Problem == null && scanned && active.Count == 0;
             Summarize();
             log("[สรุป] " + Title + " · " + Sub);
             foreach (var l in Lines) log("[สรุป] " + l);
@@ -391,7 +417,8 @@ namespace UsbGuard
         void Summarize()
         {
             int total = stopped + fixedItems.Count;
-            bool clean = !Cancelled && defender.Problem == null && scanned && found.Count == 0 && active.Count == 0 && failed.Count == 0;
+            bool stale = !updated && defender.SignatureOld;
+            bool clean = !Cancelled && defender.Problem == null && scanned && !stale && total == 0 && found.Count == 0 && active.Count == 0 && failed.Count == 0;
             Warn = !clean;
             OfferOffline = !Cancelled && defender.Available && (active.Count > 0 || !scanned);
             if (Cancelled) { Title = "ยกเลิกแล้ว ยังตรวจไม่ครบ"; Sub = "สิ่งที่แก้ไปก่อนหน้ายังมีผล กดล้างใหม่ได้"; }
@@ -400,7 +427,9 @@ namespace UsbGuard
             else if (!scanned) { Title = "ล้างเบื้องต้นแล้ว แต่ Defender สแกนไม่สำเร็จ"; Sub = "ยืนยันไม่ได้ว่าปลอดภัย"; }
             else if (found.Count > 0) { Title = "พบภัย และ Defender จัดการแล้ว"; Sub = "แนะนำให้ล้างซ้ำอีกรอบ"; }
             else if (failed.Count > 0) { Title = "ล้างแล้ว แต่บางอย่างทำไม่สำเร็จ"; Sub = "ดูรายการที่ต้องทำเองด้านล่าง"; }
-            else { Title = CleanText; Sub = total > 0 ? "แก้ไป " + total + " รายการ" : "ไม่ได้ถูกแก้อะไร"; }
+            else if (stale) { Title = "ไม่พบภัย แต่ฐานข้อมูลไวรัสเก่า"; Sub = "ต่อเน็ตแล้วกดล้างใหม่อีกครั้ง"; }
+            else if (total > 0) { Title = "พบสิ่งผิดปกติ และแก้แล้ว " + total + " รายการ"; Sub = "กดล้างซ้ำอีกรอบเพื่อตรวจว่าไม่กลับมา"; }
+            else { Title = CleanText; Sub = "ไม่ได้แก้อะไรในเครื่อง"; }
 
             Lines.Add("แก้ให้แล้ว " + total + " รายการ");
             if (stopped > 0) Lines.Add("  • หยุด/กักไวรัสสคริปต์และรายการเปิดอัตโนมัติ " + stopped + " รายการ");

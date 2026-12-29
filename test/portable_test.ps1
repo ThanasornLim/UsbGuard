@@ -88,8 +88,8 @@ try {
 
     Write-Host "`n== เปิดจากไดรฟ์ (จำลอง) =="
     Check "ตัวบนไดรฟ์ปิดตัวเอง (exit 0)" ((Start-Guard $stickExe "/allowfixed") -eq 0)
-    Check "สำเนาในเครื่องเปิดขึ้นมา" (Wait-Until { (Portable-Procs).Count -eq 1 } 30)
-    $child = (Portable-Procs)[0]
+    Check "สำเนาในเครื่องเปิดขึ้นมา" (Wait-Until { @(Portable-Procs).Count -eq 1 } 30)
+    $child = @(Portable-Procs)[0]
     $dir = Split-Path $child.ExecutablePath -Parent
     Write-Host "        $($child.CommandLine)"
     Check "สำเนาได้ /portable $d" ($child.CommandLine -like "*/portable $d*")
@@ -116,6 +116,7 @@ try {
     $runVbs = Join-Path $work "run_target.vbs"; $taskVbs = Join-Path $work "task_target.vbs"; $startVbs = Join-Path $startup "zz_usbguard_test.vbs"
     Set-Content $runVbs, $taskVbs, $startVbs $note
     $badCmd = "wscript.exe `"$runVbs`""
+    if (-not (Test-Path $runKey)) { New-Item $runKey -Force | Out-Null }   # เครื่อง CI ใหม่ๆ ยังไม่มี key นี้
     Set-ItemProperty $runKey -Name "zz_test_bad" -Value $badCmd
     Set-ItemProperty $runKey -Name "zz_test_good" -Value "$env:WINDIR\System32\notepad.exe"
     Register-ScheduledTask -TaskName "UsbGuardTest_bad" -Action (New-ScheduledTaskAction -Execute "wscript.exe" -Argument "`"$taskVbs`"") -Trigger (New-ScheduledTaskTrigger -Once -At (Get-Date).AddDays(30)) | Out-Null
@@ -138,6 +139,7 @@ try {
     Check "Run entry ปกติยังอยู่" ([bool](Get-ItemProperty $runKey -Name "zz_test_good" -ErrorAction SilentlyContinue))
     Check "task ปกติยังเปิดอยู่" ((Get-ScheduledTask -TaskName "UsbGuardTest_good").State -ne "Disabled")
     Check "มีสรุปผล" ($text -like "*[[]สรุป[]]*")
+    Check "เจอของอันตราย: ห้ามบอกว่าไม่พบไวรัส" (-not $text.Contains("ไม่พบไวรัสจากการตรวจครั้งนี้"))
     $st = Get-MpComputerStatus -ErrorAction SilentlyContinue
     Write-Host "        Defender: service=$($st.AMServiceEnabled) av=$($st.AntivirusEnabled) realtime=$($st.RealTimeProtectionEnabled) mode=$($st.AMRunningMode)"
     if (-not $st -or -not $st.RealTimeProtectionEnabled) { Check "Defender ไม่เต็มที่: ห้ามบอกว่าไม่พบไวรัส" (-not $text.Contains("ไม่พบไวรัสจากการตรวจครั้งนี้")) }

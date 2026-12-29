@@ -29,7 +29,8 @@ namespace UsbGuard
         CheckReport report;
 
         // อยู่ในรายชื่อน่ารำคาญ แต่เป็นโปรแกรมความปลอดภัย: แจ้งให้ถอนเองเท่านั้น
-        static readonly string[] SecurityNames = { "360 total security", "tencent pc manager", "kingsoft", "windows defender" };
+        static readonly string[] SecurityNames = { "360 total security", "tencent pc manager", "kingsoft", "windows defender",
+            "malware fighter", "baidu antivirus", "bytefence" };
         bool Keep(string s)
         {
             string l = (s ?? "").ToLowerInvariant();
@@ -97,6 +98,7 @@ namespace UsbGuard
                 foreach (var f in files)
                 {
                     if (Cancel.Requested) return;
+                    bool bad = false;
                     try
                     {
                         object lnk = t.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell, new object[] { f });
@@ -107,6 +109,7 @@ namespace UsbGuard
                         if (!Browsers.Contains(exe)) continue;
                         string la = args.ToLowerInvariant();
                         if (!(la.Contains("http:") || la.Contains("https:") || la.Contains("www.") || la.Contains(".com") || la.Contains("--load-extension"))) continue;
+                        bad = true;
                         // เก็บส่วน --profile-directory ไว้ ตัดลิงก์ทิ้ง
                         string keep = string.Join(" ", args.Split(' ').Where(a => a.StartsWith("--profile-directory", StringComparison.OrdinalIgnoreCase)));
                         lt.InvokeMember("Arguments", BindingFlags.SetProperty, null, lnk, new object[] { keep });
@@ -114,7 +117,7 @@ namespace UsbGuard
                         string msg = "แก้ shortcut เบราว์เซอร์ที่ถูกแอบใส่ลิงก์: " + Path.GetFileName(f);
                         r.Fixed.Add(msg); log("[แก้แล้ว] " + msg + "  (เดิม: " + args + ")");
                     }
-                    catch { }
+                    catch (Exception ex) { if (bad) r.Failed.Add("แก้ shortcut " + f + " ไม่ได้: " + ex.Message); }
                 }
             }
         }
@@ -163,6 +166,7 @@ namespace UsbGuard
                 string name = cols[1], run = cols[8], status = cols.Count > 3 ? cols[3] : "";
                 if (name.StartsWith("\\Microsoft\\", StringComparison.OrdinalIgnoreCase) || done.Contains(name)) continue;
                 if (name.Equals("\\UsbGuard", StringComparison.OrdinalIgnoreCase)) continue;
+                if (status.Equals("Disabled", StringComparison.OrdinalIgnoreCase)) continue;   // ปิดไปแล้วรอบก่อน
                 string l = run.ToLowerInvariant();
                 bool bad = IsPup(name) || IsPup(run) || BadPath(run)
                     || l.Contains("wscript") || l.Contains("cscript") || l.Contains("mshta")
@@ -225,12 +229,15 @@ namespace UsbGuard
                     string exe = p.MainModule.FileName;
                     string l = exe.ToLowerInvariant();
                     // MsMpEng อยู่ใน ProgramData และกิน CPU สูงตอนสแกน ห้ามแตะ รวมถึงตัวเราเอง
-                    if (l.Contains("\\windows defender\\") || p.Id == Process.GetCurrentProcess().Id) continue;
+                    if (l.Contains("\\windows defender") || p.Id == Process.GetCurrentProcess().Id) continue;
                     bool knownMiner = new[] { "xmrig", "nicehash", "phoenixminer", "nbminer", "t-rex", "lolminer", "cpuminer", "minerd" }.Any(n => l.Contains(n));
                     bool oddPlace = l.Contains("\\appdata\\") || l.Contains("\\temp\\") || l.Contains("\\programdata\\") || l.Contains("\\users\\public\\");
                     if (!(knownMiner || (cores > 1.5 && oddPlace && p.MainWindowHandle == IntPtr.Zero))) continue;
-                    p.Kill();
-                    QuarantineFile(exe);
+                    // เครื่องคนอื่น: โปรแกรมที่มีลายเซ็น (เช่น แอนติไวรัส) ไม่แตะ
+                    if (PortableMode && !knownMiner && (Keep(exe) || Signature.IsTrusted(exe))) continue;
+                    try { p.Kill(); }
+                    catch (Exception ex) { r.Failed.Add("หยุดโปรแกรม " + Path.GetFileName(exe) + " ไม่ได้: " + ex.Message); continue; }
+                    if (!QuarantineFile(exe)) r.Failed.Add("กักไฟล์ไม่ได้: " + exe);
                     string msg = "หยุดโปรแกรมแอบขุดเหมือง/กิน CPU: " + Path.GetFileName(exe);
                     r.Fixed.Add(msg); log("[แก้แล้ว] " + msg + "  (" + exe + ", CPU " + (cores * 100).ToString("0") + "%)");
                 }
@@ -238,7 +245,7 @@ namespace UsbGuard
             }
         }
 
-        void QuarantineFile(string f)
+        bool QuarantineFile(string f)
         {
             try
             {
@@ -248,8 +255,9 @@ namespace UsbGuard
                 string dest = Path.Combine(q, Path.GetFileName(f) + ".quarantine");
                 File.Copy(f, dest, true); File.Delete(f);
                 File.AppendAllText(Path.Combine(q, "index.txt"), dest + "\t<- " + f + Environment.NewLine);
+                return true;
             }
-            catch { }
+            catch (Exception ex) { log("  กักไม่ได้ " + f + " : " + ex.Message); return false; }
         }
 
         // ---------- 5) โปรแกรมน่ารำคาญที่ติดตั้งอยู่ (แจ้งให้ถอนเอง) ----------
