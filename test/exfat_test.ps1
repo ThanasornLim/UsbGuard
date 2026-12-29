@@ -76,7 +76,7 @@ function Guard-At([string[]]$a, [string]$stage, [scriptblock]$action, [switch]$K
     Check "โปรแกรมไปถึงขั้น $stage" (Test-Path "$hold\$stage.at")
     if (Test-Path "$hold\$stage.at") { & $action }
     if ($Kill) { $g.Process.Kill(); $g.Process.WaitForExit() }
-    Remove-Item "$hold\$stage.hold" -Force
+    Remove-Item "$hold\$stage.hold" -Force -ErrorAction SilentlyContinue
     return Wait-Guard $g
 }
 
@@ -116,9 +116,9 @@ function New-Fixture([string]$d) {
     [IO.Directory]::CreateDirectory($long) | Out-Null
     [IO.File]::WriteAllText("${long}long.txt", "long")
     # เวลาเก่า เพื่อพิสูจน์ว่าไม่ได้กลายเป็นเวลาตอนคืนไฟล์
-    (Get-Item "$d\a.txt").LastWriteTimeUtc = [DateTime]::new(2020, 1, 2, 3, 4, 6, "Utc")
-    (Get-Item "$d\a.txt").CreationTimeUtc = [DateTime]::new(2019, 5, 6, 7, 8, 10, "Utc")
-    (Get-Item "$d\docs").LastWriteTimeUtc = [DateTime]::new(2018, 1, 1, 0, 0, 0, "Utc")
+    (Get-Item "$d\a.txt").LastWriteTimeUtc = ([DateTime]"2020-01-02T03:04:06Z").ToUniversalTime()
+    (Get-Item "$d\a.txt").CreationTimeUtc = ([DateTime]"2019-05-06T07:08:10Z").ToUniversalTime()
+    (Get-Item "$d\docs").LastWriteTimeUtc = ([DateTime]"2018-01-01T00:00:00Z").ToUniversalTime()
 }
 
 function New-Backups { @(if (Test-Path $store) { Get-ChildItem $store -Directory | Where-Object { $_.FullName -notin $oldBackups } | Sort-Object CreationTimeUtc, Name }) }
@@ -213,6 +213,20 @@ try {
     try { $r = Guard-At $lock "confirm" { $script:h = [IO.File]::Open("$d\a.txt", "Open", "Read", "ReadWrite") } }
     finally { if ($script:h) { $script:h.Close() } }
     Check-Stopped $v $r $before "เปิดไฟล์ในไดรฟ์อยู่"
+
+    Write-Host "-- โปรแกรมอื่นเขียนแล้วปิดไฟล์ ระหว่างรอ format"
+    $r = Guard-At $lock "confirm" {
+        $w = [IO.File]::Open("$d\late.txt", "Create", "Write", "ReadWrite")
+        Remove-Item "$hold\confirm.hold" -Force
+        Start-Sleep 5
+        $w.Write([byte[]](1, 2, 3), 0, 3); $w.Close()
+    }
+    Check "ล้มเหลว ไม่ format ทับไฟล์ที่เพิ่งเขียน" ($r.Code -ne 0 -and (Fs $d) -eq "exFAT" -and (Get-Item "$d\late.txt").Length -eq 3)
+    Remove-Item "$d\late.txt"
+    $before = Snapshot "$d\"
+
+    Write-Host "-- ชุดสำรองหายระหว่างรอยืนยัน"
+    Check-Stopped $v (Guard-At $lock "confirm" { Remove-Item "$(Last-Backup)\files\zero.bin" -Force }) $before "ชุดสำรองไม่ตรงกับต้นฉบับ"
 
     Write-Host "-- กดยกเลิก"
     Check-Stopped $v (Guard-At $lock "confirm" { Set-Content "$hold\cancel" "" }) $before "ยกเลิก"

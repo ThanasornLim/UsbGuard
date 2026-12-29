@@ -236,17 +236,22 @@ namespace UsbGuard
             WriteManifest(b, entries);
 
             Stage("copied");
-            progress = new Progress(step, "ขั้น 2/4 ตรวจชุดสำรอง", files, bytes);
-            foreach (var e in entries.Where(x => !x.IsDir))
-            {
-                CheckCancel(cancel);
-                string copy = Path.Combine(b.FilesDir, e.Rel);
-                if (HashFromDisk(Long(copy), cancel, progress) != e.Sha) throw new LockException("ชุดสำรองไม่ตรงกับต้นฉบับ: " + e.Rel);
-            }
+            VerifyBackup(b, entries, cancel, new Progress(step, "ขั้น 2/4 ตรวจชุดสำรอง", files, bytes));
             CheckUnchanged(id.Root, entries, cancel);
             b.Phase = Backup.Verified; b.Save();
             log("ชุดสำรองผ่านการตรวจแล้ว");
             return b;
+        }
+
+        static void VerifyBackup(Backup b, List<BackupEntry> entries, CancelFlag cancel, Progress progress)
+        {
+            foreach (var e in entries)
+            {
+                CheckCancel(cancel);
+                string copy = Long(Path.Combine(b.FilesDir, e.Rel));
+                if (e.IsDir ? !Directory.Exists(copy) : !File.Exists(copy) || HashFromDisk(copy, cancel, progress) != e.Sha)
+                    throw new LockException("ชุดสำรองไม่ตรงกับต้นฉบับ: " + e.Rel);
+            }
         }
 
         static void CheckCancel(CancelFlag cancel)
@@ -379,14 +384,18 @@ namespace UsbGuard
                 try { now = Identify(id.Root, allowFixed); }
                 catch (Exception ex) { throw new LockException("ไดรฟ์ไม่เหมือนตอนเริ่ม จึงไม่ format\n(" + ex.Message + ")"); }
                 if (!id.Same(now)) throw new LockException("ไดรฟ์ที่ " + id.Root.TrimEnd('\\') + " ไม่ใช่ตัวเดิม จึงไม่ format");
+                // หน้าต่างยืนยันอาจเปิดค้างนาน: ชุดสำรองต้องยังครบก่อนลบต้นฉบับ
+                VerifyBackup(b, entries, cancel, new Progress(step, "ขั้น 3/4 ตรวจชุดสำรองอีกครั้ง", b.Files, b.Bytes));
                 CheckUnchanged(id.Root, entries, cancel);
 
                 var volume = Volume(id);
                 EnsureNotInUse(id.Root);
-                CheckCancel(cancel);
+                // โปรแกรมที่เพิ่งปิดไฟล์ระหว่างรออาจเขียนเพิ่ม
+                CheckUnchanged(id.Root, entries, cancel);
                 if (!id.Same(Read(id.Root))) throw new LockException("ไดรฟ์ที่ " + id.Root.TrimEnd('\\') + " ไม่ใช่ตัวเดิม จึงไม่ format");
 
                 formatting();
+                CheckCancel(cancel);
                 b.Phase = Backup.Formatting; b.Save();
                 step("ขั้น 3/4 กำลัง format เป็น NTFS... ห้ามถอดแฟลชไดรฟ์");
                 uint code; string error = null;
@@ -401,9 +410,11 @@ namespace UsbGuard
                 string fs = WaitFormat(id.Root);
                 if (code != 0 || fs != "NTFS")
                 {
-                    // ยังเป็นไดรฟ์ exFAT เดิม = ไม่มีอะไรถูกลบ
+                    // ถือว่าไม่มีอะไรถูกลบ เฉพาะรหัสที่แปลว่า format ไม่เคยเริ่ม และไฟล์ยังครบเหมือนเดิม
                     bool untouched = false;
-                    try { untouched = fs == "exFAT" && Read(id.Root).Serial == id.Serial; } catch (LockException) { }
+                    if (error == null && new uint[] { 1, 2, 3, 6, 7, 8, 10 }.Contains(code) && fs == "exFAT")
+                        try { untouched = Read(id.Root).Serial == id.Serial; if (untouched) CheckUnchanged(id.Root, entries, cancel); }
+                        catch (Exception) { untouched = false; }
                     if (untouched) { b.Phase = Backup.Verified; b.Save(); }
                     throw new LockException("format ไม่สำเร็จ (" + (error ?? "รหัส " + code) + ")\n\n"
                         + (untouched ? "ไดรฟ์ยังเป็น exFAT เหมือนเดิม ปิดโปรแกรมที่เปิดไฟล์อยู่ แล้วลองใหม่" : "ไฟล์ของคุณอยู่ครบในชุดสำรอง: format ไดรฟ์เป็น NTFS ใน Windows แล้วกด \"คืนไฟล์อีกครั้ง\"")
@@ -505,7 +516,7 @@ namespace UsbGuard
                     else
                     {
                         // ก๊อปเป็นไฟล์ชั่วคราวก่อน ตรวจผ่านแล้วค่อยเปลี่ยนชื่อ: ถูกขัดกลางทางจะไม่เหลือไฟล์ครึ่งเดียวในชื่อจริง
-                        string part = Long(Path.Combine(Path.GetDirectoryName(root + e.Rel), PartPrefix + id + "_" + n));
+                        string part = Long(root + e.Rel.Substring(0, e.Rel.LastIndexOf('\\') + 1) + PartPrefix + id + "_" + n);
                         if (File.Exists(part)) { File.SetAttributes(part, FileAttributes.Normal); File.Delete(part); }
                         if (Copy(Long(Path.Combine(b.FilesDir, e.Rel)), part, FileMode.CreateNew, cancel, null) != e.Sha) throw new LockException("ไฟล์ในชุดสำรองเสียหาย: " + e.Rel);
                         if (HashFromDisk(part, cancel, progress) != e.Sha) throw new LockException("เขียนลงแฟลชไดรฟ์แล้วอ่านกลับไม่ตรง: " + e.Rel);
@@ -516,10 +527,12 @@ namespace UsbGuard
                 }
                 foreach (var e in entries.Where(x => x.IsDir).Reverse()) SetInfo(Long(root + e.Rel), e, log);
 
+                // อ่านตรวจอีกรอบหลังเขียนครบ: แฟลชไดรฟ์ปลอมความจุ/ใกล้เสีย ไฟล์ที่เขียนทีหลังอาจทับไฟล์ก่อนหน้า
+                progress = new Progress(step, "ขั้น 4/4 ตรวจรอบสุดท้าย", b.Files, b.Bytes);
                 foreach (var e in entries)
                 {
                     string to = Long(root + e.Rel);
-                    if (e.IsDir ? !Directory.Exists(to) : !File.Exists(to) || new FileInfo(to).Length != e.Size)
+                    if (e.IsDir ? !Directory.Exists(to) : !File.Exists(to) || HashFromDisk(to, cancel, progress) != e.Sha)
                         throw new LockException("ตรวจแล้วคืนไฟล์ไม่ครบ: " + e.Rel);
                 }
                 if (Read(root).Serial != serial) throw new LockException("ไดรฟ์ถูกเปลี่ยนระหว่างคืนไฟล์");
