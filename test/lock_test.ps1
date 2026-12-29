@@ -163,6 +163,96 @@ try {
     Test-Writable $d
     Check "ล็อกซ้ำไม่ต้อง /convert" ((Guard @("/lock", $d, "/allowfixed")).Code -eq 0)
     Check "ปลดล็อกอีกครั้ง" ((Guard @("/unlock", $d, "/allowfixed")).Code -eq 0)
+    Dismount $v.Path
+
+    Write-Host "`n== NTFS: กรณีพิเศษ =="
+    $v = New-Vhd "edge" "ntfs"; $d = $v.Drive
+    New-Fixture $d
+    Check "unlock ไดรฟ์ที่ไม่เคยล็อก ไม่พัง" ((Guard @("/unlock", $d, "/allowfixed")).Code -eq 0)
+    # ชื่อไทย + เว้นวรรค, ไฟล์ read-only, ไฟล์ซ่อน
+    New-Item -ItemType Directory "$d\งาน ลูกค้า" | Out-Null
+    Set-Content -LiteralPath "$d\งาน ลูกค้า\รายงาน 1.txt" "thai"
+    Set-Content "$d\ro.txt" "ro"; (Get-Item "$d\ro.txt").IsReadOnly = $true
+    # ไฟล์จากเครื่องอื่น: เจ้าของเป็น SID ที่เครื่องนี้ไม่รู้จัก และ admin อ่านได้อย่างเดียว
+    Set-Content "$d\foreign.txt" "foreign"
+    $sid = "S-1-5-21-1111111111-2222222222-3333333333-1001"
+    icacls "$d\foreign.txt" /inheritance:r /grant "*${sid}:(F)" "*S-1-5-32-544:(R)" | Out-Null
+    icacls "$d\foreign.txt" /setowner "*$sid" | Out-Null
+    # deny ที่ผู้ใช้ตั้งเอง ต้องไม่หายตอนปลดล็อก
+    Set-Content "$d\userdeny.txt" "deny"
+    icacls "$d\userdeny.txt" /deny "*S-1-5-32-546:(W)" | Out-Null
+    # junction ออกนอกไดรฟ์ ต้องไม่ถูกตามไปแก้สิทธิ์
+    $outside = Join-Path $work "outside"; New-Item -ItemType Directory $outside | Out-Null
+    Set-Content "$outside\o.txt" "outside"
+    cmd /c "mklink /J $d\jump `"$outside`"" | Out-Null
+    $outsideAcl = (Acl-Text $outside) + (Acl-Text "$outside\o.txt")
+    # path ยาวเกิน 260 ตัวอักษร
+    $long = "\\?\$d\" + (("d" * 60 + "\") * 5).TrimEnd("\")
+    cmd /c "mkdir `"$long`" && echo long> `"$long\l.txt`""
+    # ไฟล์อันตราย: ต้องถูกกักก่อนล็อก
+    Set-Content "$d\photo.jpg.exe" "FAKE TEST FILE - harmless text"
+
+    $files = @("a.txt", "docs\b.txt", "งาน ลูกค้า\รายงาน 1.txt", "ro.txt", "foreign.txt", "userdeny.txt")
+    $aclBefore = @{}; foreach ($f in $files) { $aclBefore[$f] = Acl-Text "$d\$f" }
+    $hashBefore = Hashes $d $files
+
+    Check "lock สำเร็จ" ((Guard @("/lock", $d, "/allowfixed")).Code -eq 0)
+    Check "ไฟล์อันตรายถูกกักก่อนล็อก" (-not (Test-Path "$d\photo.jpg.exe"))
+    Test-Locked $d $files
+    Check "path ยาว: เขียนไม่ได้" ((cmd /c "(echo x> `"$long\new.txt`") 2>nul && echo WROTE") -notmatch "WROTE")
+    Check "ปลายทาง junction เขียนได้ปกติ" (Works { [IO.File]::AppendAllText("$outside\o.txt", "x") })
+    Check "ปลายทาง junction สิทธิ์ไม่เปลี่ยน" (((Acl-Text $outside) + (Acl-Text "$outside\o.txt")) -eq $outsideAcl)
+    Check "ล็อกซ้ำได้ ไม่พัง" ((Guard @("/lock", $d, "/allowfixed")).Code -eq 0)
+    Check "สแกนไดรฟ์ที่ล็อก: ปฏิเสธ (exit 2)" ((Guard @("/scan", "$d\")).Code -eq 2)
+    Check "ไม่มีไฟล์ทดสอบของโปรแกรมค้าง" (-not (Get-ChildItem "$d\" -Force -Filter "~usbguard_test_*"))
+
+    Check "unlock สำเร็จ" ((Guard @("/unlock", $d, "/allowfixed")).Code -eq 0)
+    foreach ($f in $files) {
+        $now = Acl-Text "$d\$f"; $same = $now -eq $aclBefore[$f]
+        Check "สิทธิ์เหมือนเดิม $f" $same
+        if (-not $same) { Write-Host "        ก่อน: $($aclBefore[$f])`n        หลัง: $now" }
+    }
+    Check "เนื้อไฟล์เหมือนเดิม" ((Hashes $d $files) -eq $hashBefore)
+    Check "path ยาว: เขียนได้แล้ว" ((cmd /c "(echo x> `"$long\new.txt`") 2>nul && echo WROTE") -match "WROTE")
+    Check "ไม่มีไฟล์ทดสอบของโปรแกรมค้าง (หลังปลด)" (-not (Get-ChildItem "$d\" -Force -Filter "~usbguard_test_*"))
+    Test-Writable $d
+    cmd /c "rmdir $d\jump"
+    Dismount $v.Path
+
+    Write-Host "`n== FAT32: ชื่อไดรฟ์แบบต่างๆ =="
+    foreach ($label in @("", "งานลูกค้า", "MY USB")) {
+        $v = New-Vhd ("label" + [Guid]::NewGuid().ToString("N").Substring(0, 6)) "fat32"; $d = $v.Drive
+        Set-Volume -DriveLetter $d[0] -NewFileSystemLabel $label
+        New-Fixture $d
+        $files = @("a.txt", "docs\b.txt", "docs\sub\c.bin"); $hashBefore = Hashes $d $files
+        $r = Guard @("/lock", $d, "/allowfixed", "/convert")
+        Check "แปลง+ล็อก label='$label'" ($r.Code -eq 0)
+        if ($r.Code -ne 0) { Write-Host $r.Text }
+        Check "ไฟล์ครบ label='$label'" ((Hashes $d $files) -eq $hashBefore)
+        Dismount $v.Path
+    }
+
+    Write-Host "`n== FAT32: มีไฟล์ถูกเปิดค้างอยู่ =="
+    $v = New-Vhd "busy" "fat32"; $d = $v.Drive
+    New-Fixture $d
+    $files = @("a.txt", "docs\b.txt", "docs\sub\c.bin"); $hashBefore = Hashes $d $files
+    $h = [IO.File]::Open("$d\a.txt", "Open", "Read", "ReadWrite")
+    try { $r = Guard @("/lock", $d, "/allowfixed", "/convert") } finally { $h.Close() }
+    Check "แปลงไม่ได้ ต้องแจ้งว่าไม่สำเร็จ" ($r.Code -ne 0)
+    Check "ยังเป็น FAT32" ((New-Object IO.DriveInfo $d).DriveFormat -eq "FAT32")
+    Check "สถานะ unlocked" ((Status $d) -eq "unlocked")
+    Check "ไฟล์ยังครบ" ((Hashes $d $files) -eq $hashBefore)
+    cmd /c "chkntfs $d" | Out-Host
+    Check "ปิดไฟล์แล้วล็อกได้" ((Guard @("/lock", $d, "/allowfixed", "/convert")).Code -eq 0)
+    Dismount $v.Path
+
+    Write-Host "`n== exFAT: ต้องปฏิเสธและไม่แตะไฟล์ =="
+    $v = New-Vhd "exfat" "exfat"; $d = $v.Drive
+    New-Fixture $d
+    $files = @("a.txt", "docs\b.txt", "docs\sub\c.bin"); $hashBefore = Hashes $d $files
+    Check "lock ถูกปฏิเสธแม้ใส่ /convert" ((Guard @("/lock", $d, "/allowfixed", "/convert")).Code -ne 0)
+    Check "ยังเป็น exFAT" ((New-Object IO.DriveInfo $d).DriveFormat -eq "exFAT")
+    Check "ไฟล์ยังครบ" ((Hashes $d $files) -eq $hashBefore)
 }
 catch { Write-Host "ผิดพลาด: $_" -ForegroundColor Red; $script:failed++ }
 finally {
