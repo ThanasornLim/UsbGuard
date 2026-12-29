@@ -10,6 +10,9 @@ $Exe = (Resolve-Path $Exe).Path
 $work = Join-Path $env:ProgramData ("UsbGuardExfatTest_" + [Guid]::NewGuid().ToString("N"))
 $hold = Join-Path $work "hold"
 New-Item -ItemType Directory $work, $hold | Out-Null
+# รันสำเนาที่อยู่บนไดรฟ์ Windows: exe บนไดรฟ์ Fixed อื่น + /allowfixed นับเป็นแบบพกพา (runner เก็บ repo ไว้ที่ D:)
+Copy-Item $Exe $work
+$Exe = Join-Path $work "UsbGuard.exe"
 $store = Join-Path $env:ProgramData "UsbGuard\Backup"
 $oldBackups = @(if (Test-Path $store) { (Get-ChildItem $store -Directory).FullName })
 $script:failed = 0
